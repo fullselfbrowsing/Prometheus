@@ -1,0 +1,1297 @@
+From c1e8e1522630f6ff89e3a5a1796df043fd826ed1 Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 09:24:14 -0500
+Subject: [PATCH 30/38] fix(22): CR-05 bind interact confirmation to extension
+ identity
+
+---
+ .../prometheus/prometheus_runtime_dialogs.cc  | 136 ++++---
+ .../prometheus/prometheus_runtime_dialogs.h   |  15 +-
+ .../ui/webui/prometheus/prometheus_web_ui.cc  |  96 ++---
+ .../prometheus_web_ui_browsertest.cc          | 363 ++++++++++--------
+ 4 files changed, 344 insertions(+), 266 deletions(-)
+
+diff --git a/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.cc b/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.cc
+index 17e1ab373a..5d50522ed5 100644
+--- a/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.cc
++++ b/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.cc
+@@ -72,12 +72,12 @@ views::Label* AddMultilineLabel(views::View* parent,
+   return parent->AddChildView(std::move(label));
+ }
+ 
+-void ConfigureDialog(views::DialogDelegate* dialog,
+-                     views::View* contents,
+-                     std::u16string accept_label,
+-                     std::u16string cancel_label,
+-                     ui::mojom::DialogButton default_button =
+-                         ui::mojom::DialogButton::kOk) {
++void ConfigureDialog(
++    views::DialogDelegate* dialog,
++    views::View* contents,
++    std::u16string accept_label,
++    std::u16string cancel_label,
++    ui::mojom::DialogButton default_button = ui::mojom::DialogButton::kOk) {
+   dialog->SetModalType(ui::mojom::ModalType::kWindow);
+   dialog->SetButtons(static_cast<int>(ui::mojom::DialogButton::kOk) |
+                      static_cast<int>(ui::mojom::DialogButton::kCancel));
+@@ -93,10 +93,10 @@ void ConfigureDialog(views::DialogDelegate* dialog,
+ 
+ class RuntimeDialogDelegate : public views::DialogDelegate {
+  public:
+-  RuntimeDialogDelegate(std::u16string accept_label,
+-                        std::u16string cancel_label,
+-                        ui::mojom::DialogButton default_button =
+-                            ui::mojom::DialogButton::kOk) {
++  RuntimeDialogDelegate(
++      std::u16string accept_label,
++      std::u16string cancel_label,
++      ui::mojom::DialogButton default_button = ui::mojom::DialogButton::kOk) {
+     auto contents = std::make_unique<views::View>();
+     contents_ = contents.get();
+     SetContentsView(std::move(contents));
+@@ -290,10 +290,40 @@ bool IsSafeDisplayText(std::string_view value, size_t maximum_bytes) {
+   });
+ }
+ 
++bool IsExtensionIdSuffix(std::string_view value) {
++  return value.size() == kExtensionPolicyIdSuffixBytes &&
++         std::ranges::all_of(value, [](char character) {
++           return character >= 'a' && character <= 'p';
++         });
++}
++
++bool IsClosedExtensionPolicySource(ExtensionPolicySource source) {
++  switch (source) {
++    case ExtensionPolicySource::kComponent:
++    case ExtensionPolicySource::kPolicy:
++    case ExtensionPolicySource::kWebStore:
++    case ExtensionPolicySource::kUnpacked:
++    case ExtensionPolicySource::kOther:
++      return true;
++  }
++}
++
++bool IsBidiFormattingControl(char16_t character) {
++  return character == 0x061c || character == 0x200e || character == 0x200f ||
++         (character >= 0x202a && character <= 0x202e) ||
++         (character >= 0x2066 && character <= 0x2069);
++}
++
++std::u16string SafeExtensionDisplayName(std::string_view extension_name) {
++  std::u16string display_name = base::UTF8ToUTF16(extension_name);
++  std::erase_if(display_name, IsBidiFormattingControl);
++  return display_name.empty() ? u"Unnamed extension" : display_name;
++}
++
+ bool IsClosedActionLabel(std::string_view label) {
+   static constexpr std::string_view kLabels[] = {
+-      "Click",  "Type",   "Key press", "Scroll", "Hover",
+-      "Select", "Clear",  "Drag",      "Drop",   "Navigate",
++      "Click",  "Type",  "Key press", "Scroll", "Hover",
++      "Select", "Clear", "Drag",      "Drop",   "Navigate",
+   };
+   return std::ranges::find(kLabels, label) != std::end(kLabels);
+ }
+@@ -315,9 +345,8 @@ bool IsValidSupervisionDialogModel(
+ 
+ class SupervisionConfirmationDialog final : public RuntimeDialogDelegate {
+  public:
+-  SupervisionConfirmationDialog(
+-      const PrometheusSupervisionDialogModel& model,
+-      PrometheusSupervisionDialogCallback callback)
++  SupervisionConfirmationDialog(const PrometheusSupervisionDialogModel& model,
++                                PrometheusSupervisionDialogCallback callback)
+       : RuntimeDialogDelegate(
+             model.kind == PrometheusSupervisionDialogKind::kEnableControl
+                 ? u"Enable control"
+@@ -333,20 +362,20 @@ class SupervisionConfirmationDialog final : public RuntimeDialogDelegate {
+         model_.kind == PrometheusSupervisionDialogKind::kEnableControl;
+     if (enabling) {
+       AddMultilineLabel(
+-          contents(), base::UTF8ToUTF16(
+-                          model_.client_label + " can act in " +
+-                          model_.target_tab_title + " until " +
+-                          model_.expires_label +
+-                          ". Prometheus will still enforce tab ownership, "
+-                          "permissions, target validation, and confirmations."));
++          contents(),
++          base::UTF8ToUTF16(
++              model_.client_label + " can act in " + model_.target_tab_title +
++              " until " + model_.expires_label +
++              ". Prometheus will still enforce tab ownership, "
++              "permissions, target validation, and confirmations."));
+     } else {
+       AddMultilineLabel(
+-          contents(), base::UTF8ToUTF16(
+-                          model_.client_label + " wants to " +
+-                          model_.action_label + " in " +
+-                          model_.target_tab_title +
+-                          ". Prometheus will recheck ownership, permissions, "
+-                          "and the current page before acting."));
++          contents(),
++          base::UTF8ToUTF16(model_.client_label + " wants to " +
++                            model_.action_label + " in " +
++                            model_.target_tab_title +
++                            ". Prometheus will recheck ownership, permissions, "
++                            "and the current page before acting."));
+     }
+     AddRow("Client", model_.client_label);
+     AddRow("Target tab", model_.target_tab_title);
+@@ -360,14 +389,12 @@ class SupervisionConfirmationDialog final : public RuntimeDialogDelegate {
+       AddRow("Controller expires", model_.expires_label);
+       AddRow("Permission boundary", model_.permission_boundary);
+     }
+-    SetCloseCallback(
+-        base::BindOnce(&SupervisionConfirmationDialog::Reply,
+-                       base::Unretained(this),
+-                       PrometheusSupervisionDialogResult::kDenied));
++    SetCloseCallback(base::BindOnce(
++        &SupervisionConfirmationDialog::Reply, base::Unretained(this),
++        PrometheusSupervisionDialogResult::kDenied));
+   }
+ 
+-  SupervisionConfirmationDialog(const SupervisionConfirmationDialog&) =
+-      delete;
++  SupervisionConfirmationDialog(const SupervisionConfirmationDialog&) = delete;
+   SupervisionConfirmationDialog& operator=(
+       const SupervisionConfirmationDialog&) = delete;
+   ~SupervisionConfirmationDialog() override = default;
+@@ -406,16 +433,17 @@ class SupervisionConfirmationDialog final : public RuntimeDialogDelegate {
+   PrometheusSupervisionDialogCallback callback_;
+ };
+ 
+-class ExtensionInteractConfirmationDialog final
+-    : public RuntimeDialogDelegate {
++class ExtensionInteractConfirmationDialog final : public RuntimeDialogDelegate {
+  public:
+   ExtensionInteractConfirmationDialog(
+       const PrometheusExtensionInteractDialogModel& model,
+       PrometheusExtensionInteractDialogCallback callback)
+-      : RuntimeDialogDelegate(u"Allow interaction", u"Keep current access",
++      : RuntimeDialogDelegate(u"Allow interaction",
++                              u"Keep current access",
+                               ui::mojom::DialogButton::kCancel),
+         title_(u"Allow Agent interaction with " +
+-               base::UTF8ToUTF16(model.extension_name) +
++               SafeExtensionDisplayName(model.extension_name) + u" [" +
++               base::UTF8ToUTF16(model.extension_id_suffix) + u"]" +
+                (model.private_mode ? u" in Private windows?" : u"?")),
+         callback_(std::move(callback)) {
+     CHECK(callback_);
+@@ -425,9 +453,13 @@ class ExtensionInteractConfirmationDialog final
+         u"actions on this extension’s visible pages. This does not allow "
+         u"scripts, hidden contexts, vault access, or extension access to "
+         u"Prometheus.");
+-    SetCloseCallback(
+-        base::BindOnce(&ExtensionInteractConfirmationDialog::Reply,
+-                       base::Unretained(this), false));
++    AddRow("Extension name", SafeExtensionDisplayName(model.extension_name));
++    AddRow("ID suffix", base::UTF8ToUTF16(model.extension_id_suffix));
++    AddRow(
++        "Install source",
++        base::UTF8ToUTF16(ExtensionPolicySourceToString(model.install_source)));
++    SetCloseCallback(base::BindOnce(&ExtensionInteractConfirmationDialog::Reply,
++                                    base::Unretained(this), false));
+   }
+ 
+   ExtensionInteractConfirmationDialog(
+@@ -451,6 +483,11 @@ class ExtensionInteractConfirmationDialog final
+   }
+ 
+  private:
++  void AddRow(std::string_view label, std::u16string value) {
++    AddMultilineLabel(contents(), base::UTF8ToUTF16(label));
++    AddMultilineLabel(contents(), std::move(value));
++  }
++
+   void Reply(bool accepted) {
+     if (callback_) {
+       std::move(callback_).Run(accepted);
+@@ -630,7 +667,7 @@ bool ShowPrometheusVaultUseConfirmationDialog(
+           base::BindOnce(
+               [](PrometheusVaultService::NativeConfirmationReply callback,
+                  bool accepted) { callback.Run(accepted); },
+-          std::move(reply_callback))));
++              std::move(reply_callback))));
+ }
+ 
+ bool ShowPrometheusSupervisionDialog(
+@@ -666,8 +703,8 @@ bool ShowPrometheusSupervisionDialog(
+             const PrometheusSupervisionDialogAutomationResponse response =
+                 SupervisionDialogAutomation().Run(exact_browser.get(), kind);
+             if (!weak_widget ||
+-                response ==
+-                    PrometheusSupervisionDialogAutomationResponse::kNoResponse) {
++                response == PrometheusSupervisionDialogAutomationResponse::
++                                kNoResponse) {
+               return;
+             }
+             views::DialogDelegate* const dialog =
+@@ -690,14 +727,15 @@ bool ShowPrometheusExtensionInteractDialog(
+     BrowserWindowInterface* exact_browser,
+     const PrometheusExtensionInteractDialogModel& model,
+     PrometheusExtensionInteractDialogCallback reply_callback) {
+-  if (!reply_callback || !IsSafeDisplayText(model.extension_name, 80u)) {
++  if (!reply_callback || !IsSafeDisplayText(model.extension_name, 80u) ||
++      !IsExtensionIdSuffix(model.extension_id_suffix) ||
++      !IsClosedExtensionPolicySource(model.install_source)) {
+     return false;
+   }
+-  return ShowDialog(
+-      exact_browser,
+-      PrometheusRuntimeDialogKind::kExtensionInteractConfirmation,
+-      std::make_unique<ExtensionInteractConfirmationDialog>(
+-          model, std::move(reply_callback)));
++  return ShowDialog(exact_browser,
++                    PrometheusRuntimeDialogKind::kExtensionInteractConfirmation,
++                    std::make_unique<ExtensionInteractConfirmationDialog>(
++                        model, std::move(reply_callback)));
+ }
+ 
+ void SetPrometheusSupervisionDialogAutomationForTesting(
+diff --git a/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h b/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h
+index af9f3d834f..b16e537e70 100644
+--- a/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h
++++ b/chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #include "base/functional/callback.h"
++#include "chrome/browser/prometheus/prometheus_extension_policy_types.h"
+ #include "chrome/browser/prometheus/prometheus_provider_registry.h"
+ #include "chrome/browser/prometheus/prometheus_vault_service.h"
+ 
+@@ -50,8 +51,8 @@ enum class PrometheusSupervisionDialogAutomationResponse {
+ 
+ // Non-production test automation is intentionally narrower than the dialog
+ // model. It receives only the exact Browser and closed supervision dialog kind.
+-using PrometheusSupervisionDialogAutomation = base::RepeatingCallback<
+-    PrometheusSupervisionDialogAutomationResponse(
++using PrometheusSupervisionDialogAutomation =
++    base::RepeatingCallback<PrometheusSupervisionDialogAutomationResponse(
+         BrowserWindowInterface*,
+         PrometheusSupervisionDialogKind)>;
+ 
+@@ -70,10 +71,10 @@ struct PrometheusSupervisionDialogModel {
+ 
+ using PrometheusSupervisionDialogCallback =
+     base::OnceCallback<void(PrometheusSupervisionDialogResult)>;
+-using PrometheusSupervisionDialogLauncher = base::RepeatingCallback<bool(
+-    BrowserWindowInterface*,
+-    const PrometheusSupervisionDialogModel&,
+-    PrometheusSupervisionDialogCallback)>;
++using PrometheusSupervisionDialogLauncher =
++    base::RepeatingCallback<bool(BrowserWindowInterface*,
++                                 const PrometheusSupervisionDialogModel&,
++                                 PrometheusSupervisionDialogCallback)>;
+ 
+ using PrometheusProviderSecretSaveCompletion = base::OnceCallback<void(bool)>;
+ using PrometheusProviderSecretSaveCallback =
+@@ -82,6 +83,8 @@ using PrometheusProviderSecretSaveCallback =
+ 
+ struct PrometheusExtensionInteractDialogModel {
+   std::string extension_name;
++  std::string extension_id_suffix;
++  ExtensionPolicySource install_source = ExtensionPolicySource::kOther;
+   bool private_mode = false;
+ };
+ 
+diff --git a/chrome/browser/ui/webui/prometheus/prometheus_web_ui.cc b/chrome/browser/ui/webui/prometheus/prometheus_web_ui.cc
+index 985bedf1ee..ed55c990dc 100644
+--- a/chrome/browser/ui/webui/prometheus/prometheus_web_ui.cc
++++ b/chrome/browser/ui/webui/prometheus/prometheus_web_ui.cc
+@@ -289,10 +289,9 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+             base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
+         "prometheusControlCancelPairingPresentation",
+-        base::BindRepeating(
+-            &PrometheusControlMessageHandler::
+-                HandleCancelSupervisionPairingPresentation,
+-            base::Unretained(this)));
++        base::BindRepeating(&PrometheusControlMessageHandler::
++                                HandleCancelSupervisionPairingPresentation,
++                            base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
+         "prometheusControlEnableSupervisionControl",
+         base::BindRepeating(
+@@ -762,16 +761,15 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+       return;
+     }
+     const std::optional<int> ordinal = args[0].GetIfInt();
+-    const double generation_number =
+-        args[1].is_double()
+-            ? args[1].GetDouble()
+-            : args[1].is_int() ? static_cast<double>(args[1].GetInt()) : 0.0;
++    const double generation_number = args[1].is_double() ? args[1].GetDouble()
++                                     : args[1].is_int()
++                                         ? static_cast<double>(args[1].GetInt())
++                                         : 0.0;
+     const std::string* const grant_value = args[2].GetIfString();
+     const std::optional<bool> private_mode = args[3].GetIfBool();
+     const std::optional<prometheus::ExtensionAgentGrant> grant =
+-        grant_value
+-            ? prometheus::ExtensionAgentGrantFromString(*grant_value)
+-            : std::nullopt;
++        grant_value ? prometheus::ExtensionAgentGrantFromString(*grant_value)
++                    : std::nullopt;
+     if (!ordinal || *ordinal < 0 ||
+         static_cast<size_t>(*ordinal) >=
+             prometheus::kMaxExtensionPolicySnapshotRows ||
+@@ -783,8 +781,8 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+       return;
+     }
+     owner_->HandleControlSetExtensionPolicyForWebUI(
+-        static_cast<size_t>(*ordinal),
+-        static_cast<uint64_t>(generation_number), *grant, *private_mode);
++        static_cast<size_t>(*ordinal), static_cast<uint64_t>(generation_number),
++        *grant, *private_mode);
+   }
+ 
+   std::optional<size_t> ParseSupervisionOrdinal(
+@@ -831,9 +829,9 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+       return;
+     }
+     const std::optional<BoundSupervisionIntent> intent =
+-        ParseBoundSupervisionIntent(
+-            args, prometheus::kMaxControlSupervisionTargets,
+-            /*requires_confirmation=*/false);
++        ParseBoundSupervisionIntent(args,
++                                    prometheus::kMaxControlSupervisionTargets,
++                                    /*requires_confirmation=*/false);
+     if (!intent) {
+       Reject("Refresh the target list before replacing the pairing code");
+       return;
+@@ -842,8 +840,7 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+         intent->ordinal, intent->snapshot_generation);
+   }
+ 
+-  void HandleCancelSupervisionPairingPresentation(
+-      const base::ListValue& args) {
++  void HandleCancelSupervisionPairingPresentation(const base::ListValue& args) {
+     AllowJavascript();
+     if (!owner_) {
+       return;
+@@ -888,8 +885,7 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+             : std::optional<bool>(true);
+     if (!ordinal || !snapshot_generation || !confirmed || !*confirmed ||
+         *ordinal < 0 || static_cast<size_t>(*ordinal) >= maximum ||
+-        !base::UnguessableToken::DeserializeFromString(
+-            *snapshot_generation)) {
++        !base::UnguessableToken::DeserializeFromString(*snapshot_generation)) {
+       return std::nullopt;
+     }
+     return BoundSupervisionIntent{
+@@ -949,9 +945,9 @@ class PrometheusControlMessageHandler : public content::WebUIMessageHandler {
+       return;
+     }
+     const std::optional<BoundSupervisionIntent> intent =
+-        ParseBoundSupervisionIntent(
+-            args, prometheus::kMaxControlSupervisionTargets,
+-            /*requires_confirmation=*/true);
++        ParseBoundSupervisionIntent(args,
++                                    prometheus::kMaxControlSupervisionTargets,
++                                    /*requires_confirmation=*/true);
+     if (!intent) {
+       Reject("Confirm ending supervision from a fresh target row");
+       return;
+@@ -1130,7 +1126,8 @@ class PrometheusSidePanelMessageHandler : public content::WebUIMessageHandler {
+     }
+     if (!args.empty()) {
+       owner_->HandleInvalidRuntimeMessageForWebUI(
+-          "End supervision accepts no result, title, target, or session values");
++          "End supervision accepts no result, title, target, or session "
++          "values");
+       return;
+     }
+     owner_->HandleEndSelectedTabSupervisionForWebUI();
+@@ -1611,13 +1608,11 @@ void PrometheusControlPanelUI::HandleControlSavePolicyForWebUI(
+ void PrometheusControlPanelUI::HandleControlManageExtensionsForWebUI() {
+   if (!HasExactControlBinding()) {
+     SendExtensionPolicyOperation(
+-        "TARGET_LOST", false,
+-        "Reload the exact regular-profile control panel");
++        "TARGET_LOST", false, "Reload the exact regular-profile control panel");
+     return;
+   }
+   bound_web_contents_->OpenURL(
+-      content::OpenURLParams(GURL("chrome://extensions"),
+-                             content::Referrer(),
++      content::OpenURLParams(GURL("chrome://extensions"), content::Referrer(),
+                              WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                              ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
+                              /*is_renderer_initiated=*/false),
+@@ -1631,8 +1626,7 @@ void PrometheusControlPanelUI::HandleControlSetExtensionPolicyForWebUI(
+     bool private_mode) {
+   if (!HasExactControlBinding() || !extension_policy_service_) {
+     SendExtensionPolicyOperation(
+-        "TARGET_LOST", false,
+-        "Reload the exact regular-profile control panel");
++        "TARGET_LOST", false, "Reload the exact regular-profile control panel");
+     SendFreshControlSnapshot();
+     return;
+   }
+@@ -1666,8 +1660,7 @@ void PrometheusControlPanelUI::HandleControlSetExtensionPolicyForWebUI(
+   }
+   if (private_mode &&
+       (!row.native_private_eligible ||
+-       ExtensionGrantRank(grant) >
+-           ExtensionGrantRank(row.requested_regular))) {
++       ExtensionGrantRank(grant) > ExtensionGrantRank(row.requested_regular))) {
+     SendExtensionPolicyOperation(
+         "PRIVATE_DENIED", false,
+         "Agent access is blocked for this extension in Private mode.");
+@@ -1695,6 +1688,8 @@ void PrometheusControlPanelUI::HandleControlSetExtensionPolicyForWebUI(
+   pending_extension_policy_mutation_ = std::move(mutation);
+   const prometheus::PrometheusExtensionInteractDialogModel model{
+       .extension_name = row.name,
++      .extension_id_suffix = row.id_suffix,
++      .install_source = row.source,
+       .private_mode = private_mode,
+   };
+   if (!prometheus::ShowPrometheusExtensionInteractDialog(
+@@ -1711,10 +1706,9 @@ void PrometheusControlPanelUI::HandleControlSetExtensionPolicyForWebUI(
+   }
+   views::Widget* const dialog =
+       prometheus::PrometheusRuntimeDialogWidgetForTesting();
+-  if (!dialog ||
+-      prometheus::PrometheusRuntimeDialogKindForTesting() !=
+-          prometheus::PrometheusRuntimeDialogKind::
+-              kExtensionInteractConfirmation) {
++  if (!dialog || prometheus::PrometheusRuntimeDialogKindForTesting() !=
++                     prometheus::PrometheusRuntimeDialogKind::
++                         kExtensionInteractConfirmation) {
+     DismissPendingExtensionConfirmation(/*announce_stale=*/false);
+     SendExtensionPolicyOperation(
+         "DIALOG_UNAVAILABLE", false,
+@@ -1729,16 +1723,14 @@ void PrometheusControlPanelUI::ApplyExtensionPolicyMutation(
+     const PendingExtensionPolicyMutation& mutation) {
+   if (!HasExactControlBinding() || !extension_policy_service_) {
+     SendExtensionPolicyOperation(
+-        "TARGET_LOST", false,
+-        "Reload the exact regular-profile control panel");
++        "TARGET_LOST", false, "Reload the exact regular-profile control panel");
+     SendFreshControlSnapshot();
+     return;
+   }
+   const std::optional<std::string> current_extension_id =
+       extension_policy_service_->ResolveExtensionIdForMutation(
+           mutation.ordinal, mutation.generation);
+-  if (!current_extension_id ||
+-      *current_extension_id != mutation.extension_id) {
++  if (!current_extension_id || *current_extension_id != mutation.extension_id) {
+     SendExtensionPolicyOperation(
+         "STALE_POLICY", false,
+         "The extension list changed. Review the current extension and try "
+@@ -1781,13 +1773,11 @@ void PrometheusControlPanelUI::ApplyExtensionPolicyMutation(
+   SendFreshControlSnapshot();
+ }
+ 
+-void PrometheusControlPanelUI::OnExtensionInteractConfirmation(
+-    bool accepted) {
++void PrometheusControlPanelUI::OnExtensionInteractConfirmation(bool accepted) {
+   if (!pending_extension_policy_mutation_) {
+     return;
+   }
+-  PendingExtensionPolicyMutation mutation =
+-      *pending_extension_policy_mutation_;
++  PendingExtensionPolicyMutation mutation = *pending_extension_policy_mutation_;
+   pending_extension_policy_mutation_.reset();
+   if (!accepted) {
+     SendExtensionPolicyOperation("CANCELLED", false, std::string());
+@@ -1861,8 +1851,7 @@ void PrometheusControlPanelUI::HandleControlCreateSupervisionPairingForWebUI(
+           : prometheus::PrometheusControlSupervisionCreateResult{
+                 .status = "TARGET_LOST",
+                 .accepted = false,
+-                .recovery =
+-                    "Reload the exact regular-profile control panel"});
++                .recovery = "Reload the exact regular-profile control panel"});
+   SendFreshControlSnapshot();
+ }
+ 
+@@ -1876,8 +1865,7 @@ void PrometheusControlPanelUI::HandleControlReplaceSupervisionPairingForWebUI(
+           : prometheus::PrometheusControlSupervisionCreateResult{
+                 .status = "TARGET_LOST",
+                 .accepted = false,
+-                .recovery =
+-                    "Reload the exact regular-profile control panel"});
++                .recovery = "Reload the exact regular-profile control panel"});
+   SendFreshControlSnapshot();
+ }
+ 
+@@ -1886,8 +1874,7 @@ void PrometheusControlPanelUI::
+   SendControlOperation(
+       HasExactControlBinding()
+           ? prometheus::ControlSupervisionOperationValue(
+-                control_runtime_->CancelSupervisionPairingPresentation(
+-                    ordinal))
++                control_runtime_->CancelSupervisionPairingPresentation(ordinal))
+           : ControlErrorValue("Reload the exact regular-profile control panel",
+                               "TARGET_LOST"));
+   SendFreshControlSnapshot();
+@@ -2005,10 +1992,8 @@ base::DictValue PrometheusControlPanelUI::BuildExtensionPolicySnapshot() const {
+     base::ListValue rows;
+     size_t agent_enabled_count = 0;
+     for (const prometheus::ExtensionPolicyRow& row : snapshot.rows) {
+-      if (row.effective_regular !=
+-              prometheus::ExtensionAgentGrant::kBlocked ||
+-          row.effective_private !=
+-              prometheus::ExtensionAgentGrant::kBlocked) {
++      if (row.effective_regular != prometheus::ExtensionAgentGrant::kBlocked ||
++          row.effective_private != prometheus::ExtensionAgentGrant::kBlocked) {
+         ++agent_enabled_count;
+       }
+       if (std::optional<base::DictValue> row_value =
+@@ -2017,8 +2002,7 @@ base::DictValue PrometheusControlPanelUI::BuildExtensionPolicySnapshot() const {
+       }
+     }
+     value.Set("installed_count", static_cast<int>(snapshot.rows.size()));
+-    value.Set("agent_enabled_count",
+-              static_cast<int>(agent_enabled_count));
++    value.Set("agent_enabled_count", static_cast<int>(agent_enabled_count));
+     value.Set("rows", std::move(rows));
+   }
+ 
+diff --git a/chrome/browser/ui/webui/prometheus/prometheus_web_ui_browsertest.cc b/chrome/browser/ui/webui/prometheus/prometheus_web_ui_browsertest.cc
+index 94935dde42..50e010dc6c 100644
+--- a/chrome/browser/ui/webui/prometheus/prometheus_web_ui_browsertest.cc
++++ b/chrome/browser/ui/webui/prometheus/prometheus_web_ui_browsertest.cc
+@@ -61,6 +61,7 @@
+ #include "ui/base/mojom/dialog_button.mojom.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/switches.h"
++#include "ui/views/controls/label.h"
+ #include "ui/views/controls/textfield/textfield.h"
+ #include "ui/views/controls/webview/webview.h"
+ #include "ui/views/view_utils.h"
+@@ -71,31 +72,22 @@
+ namespace {
+ 
+ template <typename T>
+-concept HasFormattedPairingCode = requires(T value) {
+-  value.formatted_code;
+-};
++concept HasFormattedPairingCode = requires(T value) { value.formatted_code; };
+ 
++static_assert(HasFormattedPairingCode<
++              prometheus::PrometheusControlSupervisionCreateResult>);
+ static_assert(
+-    HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionCreateResult>);
+-static_assert(
+-    !HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionSnapshot>);
+-static_assert(
+-    !HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionOperationResult>);
+-static_assert(
+-    !HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionTargetRow>);
++    !HasFormattedPairingCode<prometheus::PrometheusControlSupervisionSnapshot>);
++static_assert(!HasFormattedPairingCode<
++              prometheus::PrometheusControlSupervisionOperationResult>);
++static_assert(!HasFormattedPairingCode<
++              prometheus::PrometheusControlSupervisionTargetRow>);
++static_assert(!HasFormattedPairingCode<
++              prometheus::PrometheusControlSupervisionConnectedRow>);
++static_assert(!HasFormattedPairingCode<
++              prometheus::PrometheusControlSupervisionRecentRow>);
+ static_assert(
+-    !HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionConnectedRow>);
+-static_assert(
+-    !HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionRecentRow>);
+-static_assert(
+-    !HasFormattedPairingCode<
+-        prometheus::PrometheusControlSupervisionAuditRow>);
++    !HasFormattedPairingCode<prometheus::PrometheusControlSupervisionAuditRow>);
+ 
+ views::WebView* FindWebView(views::View* view) {
+   if (!view) {
+@@ -112,6 +104,21 @@ views::WebView* FindWebView(views::View* view) {
+   return nullptr;
+ }
+ 
++std::u16string CollectLabelText(views::View* view) {
++  if (!view) {
++    return std::u16string();
++  }
++  std::u16string text;
++  if (auto* const label = views::AsViewClass<views::Label>(view)) {
++    text = label->GetText();
++    text.push_back(u'\n');
++  }
++  for (views::View* child : view->children()) {
++    text += CollectLabelText(child);
++  }
++  return text;
++}
++
+ }  // namespace
+ 
+ class PrometheusWebUIFoundationBrowserTest : public InProcessBrowserTest {
+@@ -252,20 +259,18 @@ class PrometheusControlPanelBrowserTest
+   }
+ };
+ 
+-class PrometheusWebUIBrowserTest
+-    : public PrometheusWebUIFoundationBrowserTest {
++class PrometheusWebUIBrowserTest : public PrometheusWebUIFoundationBrowserTest {
+  protected:
+   prometheus::PrometheusSupervisionProfileService* supervision_service() {
+-    return prometheus::PrometheusSupervisionProfileServiceFactory::GetForProfile(
+-        browser()->profile());
++    return prometheus::PrometheusSupervisionProfileServiceFactory::
++        GetForProfile(browser()->profile());
+   }
+ 
+   prometheus::SupervisionRedemptionResult RedeemSelectedTab(
+       std::string_view label) {
+     prometheus::SupervisionRedemptionResult redemption;
+     auto* const service = supervision_service();
+-    tabs::TabInterface* const selected_tab =
+-        browser()->GetActiveTabInterface();
++    tabs::TabInterface* const selected_tab = browser()->GetActiveTabInterface();
+     EXPECT_TRUE(service);
+     EXPECT_TRUE(selected_tab);
+     if (!service || !selected_tab) {
+@@ -287,8 +292,7 @@ class PrometheusWebUIBrowserTest
+         prometheus::PrometheusAgentProfileServiceFactory::GetForProfile(
+             browser()->profile());
+     EXPECT_TRUE(service);
+-    tabs::TabInterface* const selected_tab =
+-        browser()->GetActiveTabInterface();
++    tabs::TabInterface* const selected_tab = browser()->GetActiveTabInterface();
+     EXPECT_TRUE(selected_tab);
+     if (!service || !selected_tab) {
+       return std::string();
+@@ -313,8 +317,7 @@ class PrometheusWebUIBrowserTest
+     return claim_result.ok ? created.session->id : std::string();
+   }
+ 
+-  void EnableControlAndAccept(
+-      const base::UnguessableToken& dashboard_session) {
++  void EnableControlAndAccept(const base::UnguessableToken& dashboard_session) {
+     auto* const service = supervision_service();
+     ASSERT_TRUE(service);
+     ASSERT_TRUE(service->EnableControl(dashboard_session).ok);
+@@ -371,8 +374,7 @@ IN_PROC_BROWSER_TEST_F(PrometheusWebUIBrowserTest,
+   for (const std::string& forbidden : std::vector<std::string>{
+            "formatted_code", "pairing_code", "session_id", "lease_id",
+            "owner_id", "profile_path", "browser_id", "tab_id", "document_",
+-           "epoch", "sequence", "bearer", "address", "content",
+-           "raw_value"}) {
++           "epoch", "sequence", "bearer", "address", "content", "raw_value"}) {
+     EXPECT_EQ(std::string::npos, serialized.find(forbidden)) << forbidden;
+   }
+ }
+@@ -559,8 +561,7 @@ IN_PROC_BROWSER_TEST_F(
+     PrometheusWebUIBrowserTest,
+     SupervisionRuntimeTargetRejectsStaleCrossWindowAndPrivilegedRows) {
+   ASSERT_TRUE(embedded_test_server()->Start());
+-  const GURL first_target_url =
+-      embedded_test_server()->GetURL("/title1.html");
++  const GURL first_target_url = embedded_test_server()->GetURL("/title1.html");
+   const GURL replacement_target_url =
+       embedded_test_server()->GetURL("other.test", "/title2.html");
+   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), first_target_url));
+@@ -569,9 +570,9 @@ IN_PROC_BROWSER_TEST_F(
+   ASSERT_TRUE(other_browser);
+   ASSERT_TRUE(
+       ui_test_utils::NavigateToURL(other_browser, replacement_target_url));
+-  ASSERT_TRUE(AddTabAtIndexToBrowser(
+-      browser(), 1, GURL(chrome::kChromeUISettingsURL),
+-      ui::PAGE_TRANSITION_TYPED));
++  ASSERT_TRUE(AddTabAtIndexToBrowser(browser(), 1,
++                                     GURL(chrome::kChromeUISettingsURL),
++                                     ui::PAGE_TRANSITION_TYPED));
+   ASSERT_TRUE(AddTabAtIndexToBrowser(
+       browser(), 2, GURL(chrome::kChromeUIPrometheusControlPanelURL),
+       ui::PAGE_TRANSITION_TYPED));
+@@ -605,8 +606,7 @@ IN_PROC_BROWSER_TEST_F(
+     JSON.stringify(window.prometheusControlSnapshotForTesting.supervision)
+   )")
+                                            .ExtractString();
+-  EXPECT_EQ(std::string::npos,
+-            initial_snapshot.find("chrome://settings"));
++  EXPECT_EQ(std::string::npos, initial_snapshot.find("chrome://settings"));
+   EXPECT_EQ(std::string::npos,
+             initial_snapshot.find(
+                 url::Origin::Create(replacement_target_url).Serialize()));
+@@ -641,8 +641,8 @@ IN_PROC_BROWSER_TEST_F(
+   tabs::TabInterface* const target_a = browser()->GetActiveTabInterface();
+   ASSERT_TRUE(target_a);
+ 
+-  ASSERT_TRUE(AddTabAtIndexToBrowser(
+-      browser(), 1, target_b_url, ui::PAGE_TRANSITION_TYPED));
++  ASSERT_TRUE(AddTabAtIndexToBrowser(browser(), 1, target_b_url,
++                                     ui::PAGE_TRANSITION_TYPED));
+   browser()->tab_strip_model()->ActivateTabAt(1);
+   ASSERT_FALSE(ClaimSelectedTabForAgent("Target B owner").empty());
+   tabs::TabInterface* const target_b = browser()->GetActiveTabInterface();
+@@ -697,37 +697,35 @@ IN_PROC_BROWSER_TEST_F(
+         .ExtractBool();
+   }));
+ 
+-  const std::string replace_generation =
+-      content::EvalJs(control_contents, R"(
++  const std::string replace_generation = content::EvalJs(control_contents, R"(
+         window.prometheusControlSnapshotForTesting.supervision
+             .snapshot_generation
+       )")
+-          .ExtractString();
++                                             .ExtractString();
+   browser()->tab_strip_model()->MoveWebContentsAt(
+       /*index=*/1, /*to_position=*/0, /*select_after_move=*/false);
+   ASSERT_TRUE(content::ExecJs(control_contents, R"(
+     chrome.send('prometheusControlRefresh');
+   )"));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+-    return content::EvalJs(
+-               control_contents,
+-               content::JsReplace(R"(
++    return content::EvalJs(control_contents,
++                           content::JsReplace(
++                               R"(
+       window.prometheusControlSnapshotForTesting?.supervision
+               ?.snapshot_generation !== $1 &&
+           window.prometheusControlSnapshotForTesting.supervision
+               ?.targets?.[0]?.safe_origin === $2
+     )",
+-                                  replace_generation,
+-                                  url::Origin::Create(target_b_url).Serialize()))
++                               replace_generation,
++                               url::Origin::Create(target_b_url).Serialize()))
+         .ExtractBool();
+   }));
+-  ASSERT_TRUE(content::ExecJs(
+-      control_contents,
+-      content::JsReplace(R"(
++  ASSERT_TRUE(content::ExecJs(control_contents,
++                              content::JsReplace(R"(
+     window.prometheusControlPairingCreateResultForTesting = undefined;
+     chrome.send('prometheusControlReplacePairing', [0, $1]);
+   )",
+-                         replace_generation)));
++                                                 replace_generation)));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return content::EvalJs(control_contents, R"(
+       window.prometheusControlPairingCreateResultForTesting?.status ===
+@@ -751,12 +749,11 @@ IN_PROC_BROWSER_TEST_F(
+         .ExtractBool();
+   }));
+ 
+-  const std::string revoke_generation =
+-      content::EvalJs(control_contents, R"(
++  const std::string revoke_generation = content::EvalJs(control_contents, R"(
+         window.prometheusControlSnapshotForTesting.supervision
+             .snapshot_generation
+       )")
+-          .ExtractString();
++                                            .ExtractString();
+   EnableControlAndAccept(beta.dashboard_session);
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return content::EvalJs(control_contents, R"(
+@@ -766,14 +763,13 @@ IN_PROC_BROWSER_TEST_F(
+     )")
+         .ExtractBool();
+   }));
+-  ASSERT_TRUE(content::ExecJs(
+-      control_contents,
+-      content::JsReplace(R"(
++  ASSERT_TRUE(
++      content::ExecJs(control_contents, content::JsReplace(R"(
+     window.prometheusControlOperationForTesting = undefined;
+     chrome.send(
+         'prometheusControlRevokeSupervisionSession', [0, $1, true]);
+   )",
+-                         revoke_generation)));
++                                                           revoke_generation)));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return content::EvalJs(control_contents, R"(
+       window.prometheusControlOperationForTesting?.status === 'TARGET_LOST'
+@@ -791,37 +787,35 @@ IN_PROC_BROWSER_TEST_F(
+            )")
+                .ExtractBool();
+   }));
+-  const std::string end_generation =
+-      content::EvalJs(control_contents, R"(
++  const std::string end_generation = content::EvalJs(control_contents, R"(
+         window.prometheusControlSnapshotForTesting.supervision
+             .snapshot_generation
+       )")
+-          .ExtractString();
++                                         .ExtractString();
+   browser()->tab_strip_model()->MoveWebContentsAt(
+       /*index=*/1, /*to_position=*/0, /*select_after_move=*/false);
+   ASSERT_TRUE(content::ExecJs(control_contents, R"(
+     chrome.send('prometheusControlRefresh');
+   )"));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+-    return content::EvalJs(
+-               control_contents,
+-               content::JsReplace(R"(
++    return content::EvalJs(control_contents,
++                           content::JsReplace(
++                               R"(
+       window.prometheusControlSnapshotForTesting?.supervision
+               ?.snapshot_generation !== $1 &&
+           window.prometheusControlSnapshotForTesting.supervision
+               ?.targets?.[0]?.safe_origin === $2
+     )",
+-                                  end_generation,
+-                                  url::Origin::Create(target_a_url).Serialize()))
++                               end_generation,
++                               url::Origin::Create(target_a_url).Serialize()))
+         .ExtractBool();
+   }));
+-  ASSERT_TRUE(content::ExecJs(
+-      control_contents,
+-      content::JsReplace(R"(
++  ASSERT_TRUE(
++      content::ExecJs(control_contents, content::JsReplace(R"(
+     window.prometheusControlOperationForTesting = undefined;
+     chrome.send('prometheusControlEndTargetSupervision', [0, $1, true]);
+   )",
+-                         end_generation)));
++                                                           end_generation)));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return content::EvalJs(control_contents, R"(
+       window.prometheusControlOperationForTesting?.status === 'TARGET_LOST'
+@@ -1542,8 +1536,9 @@ IN_PROC_BROWSER_TEST_F(PrometheusWebUIFoundationBrowserTest,
+ // rendered Parity Matrix. Plan 22-04 Task 3 replaced the fixed
+ // "unsupported"/"No verified fixture" placeholder with this data; this test
+ // is the regression guard against that placeholder silently returning.
+-IN_PROC_BROWSER_TEST_F(PrometheusWebUIFoundationBrowserTest,
+-                       ParityMatrixRendersRealFiveCategoryCompatibilityEvidence) {
++IN_PROC_BROWSER_TEST_F(
++    PrometheusWebUIFoundationBrowserTest,
++    ParityMatrixRendersRealFiveCategoryCompatibilityEvidence) {
+   content::WebContents* const web_contents =
+       NavigateTo(chrome::kChromeUIPrometheusControlPanelURL);
+ 
+@@ -1645,8 +1640,7 @@ IN_PROC_BROWSER_TEST_F(PrometheusControlPanelBrowserTest,
+   EXPECT_TRUE(BodyTextContentContains(web_contents, "No runtime logs yet"));
+   EXPECT_TRUE(BodyTextContentContains(web_contents,
+                                       "Run a task or refresh diagnostics."));
+-  EXPECT_TRUE(BodyTextContentContains(
+-      web_contents, "No dashboards connected"));
++  EXPECT_TRUE(BodyTextContentContains(web_contents, "No dashboards connected"));
+   EXPECT_TRUE(BodyTextContentContains(
+       web_contents, "Create a pairing code to begin view-only supervision."));
+   EXPECT_TRUE(BodyTextContentContains(web_contents, "No parity rows loaded"));
+@@ -3711,8 +3705,7 @@ IN_PROC_BROWSER_TEST_F(
+   EXPECT_TRUE(BodyTextContentContains(web_contents, "Locked on"));
+   EXPECT_TRUE(BodyTextContentContains(web_contents, "Native only"));
+   EXPECT_TRUE(BodyTextContentContains(web_contents, "Required every time"));
+-  EXPECT_TRUE(
+-      BodyTextContentContains(web_contents, "Available locally"));
++  EXPECT_TRUE(BodyTextContentContains(web_contents, "Available locally"));
+   EXPECT_TRUE(BodyTextContentContains(
+       web_contents,
+       "View only by default. Control requires approval in Prometheus."));
+@@ -4422,9 +4415,8 @@ IN_PROC_BROWSER_TEST_F(PrometheusWebUIFoundationBrowserTest,
+                   .ExtractBool());
+ }
+ 
+-IN_PROC_BROWSER_TEST_F(
+-    PrometheusWebUIBrowserTest,
+-    SidePanelSupervisionRuntimeStateIsSanitizedAndBounded) {
++IN_PROC_BROWSER_TEST_F(PrometheusWebUIBrowserTest,
++                       SidePanelSupervisionRuntimeStateIsSanitizedAndBounded) {
+   content::WebContents* const target_contents =
+       browser()->tab_strip_model()->GetActiveWebContents();
+   ASSERT_TRUE(target_contents);
+@@ -4478,9 +4470,8 @@ IN_PROC_BROWSER_TEST_F(
+   }
+ }
+ 
+-IN_PROC_BROWSER_TEST_F(
+-    PrometheusWebUIBrowserTest,
+-    SidePanelSupervisionRuntimeActionsRequireZeroArguments) {
++IN_PROC_BROWSER_TEST_F(PrometheusWebUIBrowserTest,
++                       SidePanelSupervisionRuntimeActionsRequireZeroArguments) {
+   PrometheusSidePanelUI* const controller = ShowSidePanel(browser());
+   ASSERT_TRUE(controller);
+   content::WebContents* const side_panel_contents =
+@@ -4491,8 +4482,8 @@ IN_PROC_BROWSER_TEST_F(
+        std::vector<std::string>{"prometheusStopSupervisionControl",
+                                 "prometheusEndSelectedTabSupervision",
+                                 "prometheusOpenSupervisionManagement"}) {
+-    ASSERT_TRUE(content::ExecJs(
+-        side_panel_contents, content::JsReplace(R"(
++    ASSERT_TRUE(
++        content::ExecJs(side_panel_contents, content::JsReplace(R"(
+           window.prometheusRuntimeOperationForTesting = null;
+           chrome.send($1, [{
+             tab_id: 1,
+@@ -4503,7 +4494,7 @@ IN_PROC_BROWSER_TEST_F(
+             title: 'FORGED_TITLE',
+           }]);
+         )",
+-                                                message)));
++                                                                message)));
+     ASSERT_TRUE(base::test::RunUntil([&]() {
+       return content::EvalJs(side_panel_contents, R"(
+         window.prometheusRuntimeOperationForTesting?.status ===
+@@ -4511,11 +4502,10 @@ IN_PROC_BROWSER_TEST_F(
+       )")
+           .ExtractBool();
+     })) << message;
+-    const std::string operation =
+-        content::EvalJs(side_panel_contents, R"(
++    const std::string operation = content::EvalJs(side_panel_contents, R"(
+           JSON.stringify(window.prometheusRuntimeOperationForTesting);
+         )")
+-            .ExtractString();
++                                      .ExtractString();
+     EXPECT_EQ(std::string::npos, operation.find("FORGED_SESSION")) << message;
+     EXPECT_EQ(std::string::npos, operation.find("FORGED_CONTROLLER"))
+         << message;
+@@ -4554,8 +4544,8 @@ IN_PROC_BROWSER_TEST_F(
+       browser()->tab_strip_model()->GetActiveWebContents();
+   ASSERT_TRUE(target_contents);
+   content::TitleWatcher title_watcher(target_contents, u"Quarterly report");
+-  ASSERT_TRUE(content::ExecJs(target_contents,
+-                              "document.title = 'Quarterly report';"));
++  ASSERT_TRUE(
++      content::ExecJs(target_contents, "document.title = 'Quarterly report';"));
+   EXPECT_EQ(u"Quarterly report", title_watcher.WaitAndGetTitle());
+ 
+   PrometheusSidePanelUI* const controller = ShowSidePanel(browser());
+@@ -4662,8 +4652,8 @@ IN_PROC_BROWSER_TEST_F(
+   ASSERT_TRUE(viewer.ok);
+   EnableControlAndAccept(viewer.dashboard_session);
+ 
+-  ASSERT_TRUE(
+-      AddTabAtIndexToBrowser(browser(), 1, other_url, ui::PAGE_TRANSITION_TYPED));
++  ASSERT_TRUE(AddTabAtIndexToBrowser(browser(), 1, other_url,
++                                     ui::PAGE_TRANSITION_TYPED));
+   browser()->tab_strip_model()->ActivateTabAt(1);
+   ASSERT_TRUE(content::WaitForLoadStop(
+       browser()->tab_strip_model()->GetActiveWebContents()));
+@@ -4702,8 +4692,7 @@ IN_PROC_BROWSER_TEST_F(
+   }));
+   EXPECT_EQ(1u, service->controller_count_for_testing());
+ 
+-  Browser* const private_window =
+-      CreateIncognitoBrowser(browser()->profile());
++  Browser* const private_window = CreateIncognitoBrowser(browser()->profile());
+   ASSERT_TRUE(private_window);
+   ASSERT_TRUE(ui_test_utils::NavigateToURL(private_window, other_url));
+   ASSERT_TRUE(ShowSidePanel(private_window));
+@@ -4844,8 +4833,8 @@ IN_PROC_BROWSER_TEST_F(
+   ASSERT_TRUE(second_viewer.ok);
+   ASSERT_EQ(stable_tab_id, first_viewer.stable_tab_id);
+   ASSERT_EQ(stable_tab_id, second_viewer.stable_tab_id);
+-  ASSERT_TRUE(
+-      AddTabAtIndexToBrowser(browser(), 1, other_url, ui::PAGE_TRANSITION_TYPED));
++  ASSERT_TRUE(AddTabAtIndexToBrowser(browser(), 1, other_url,
++                                     ui::PAGE_TRANSITION_TYPED));
+   browser()->tab_strip_model()->ActivateTabAt(1);
+   ASSERT_TRUE(content::WaitForLoadStop(
+       browser()->tab_strip_model()->GetActiveWebContents()));
+@@ -4882,7 +4871,7 @@ IN_PROC_BROWSER_TEST_F(
+     return service->viewer_count_for_testing(stable_tab_id) == 1u;
+   }));
+   side_panel_contents->GetController().Reload(content::ReloadType::NORMAL,
+-                                               false);
++                                              false);
+   ASSERT_TRUE(content::WaitForLoadStop(side_panel_contents));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return content::EvalJs(side_panel_contents, R"(
+@@ -4910,9 +4899,9 @@ IN_PROC_BROWSER_TEST_F(
+   const GURL target_url =
+       embedded_test_server()->GetURL("a.test", "/title1.html");
+   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), target_url));
+-  ASSERT_TRUE(content::ExecJs(
+-      browser()->tab_strip_model()->GetActiveWebContents(),
+-      "document.title = 'Quarterly report';"));
++  ASSERT_TRUE(
++      content::ExecJs(browser()->tab_strip_model()->GetActiveWebContents(),
++                      "document.title = 'Quarterly report';"));
+ 
+   PrometheusSidePanelUI* const controller = ShowSidePanel(browser());
+   ASSERT_TRUE(controller);
+@@ -5177,9 +5166,8 @@ IN_PROC_BROWSER_TEST_F(
+     stop.click();
+     stop.click();
+   )"));
+-  ASSERT_TRUE(base::test::RunUntil([&]() {
+-    return service->controller_count_for_testing() == 0u;
+-  }));
++  ASSERT_TRUE(base::test::RunUntil(
++      [&]() { return service->controller_count_for_testing() == 0u; }));
+   EXPECT_TRUE(content::EvalJs(side_panel_contents, R"(
+     (() => {
+       const messages = window.prometheusSupervisionMessagesForTesting;
+@@ -5333,8 +5321,8 @@ IN_PROC_BROWSER_TEST_F(
+   ASSERT_TRUE(zoom_map);
+   const content::GlobalRenderFrameHostId side_panel_frame_id =
+       side_panel_contents->GetPrimaryMainFrame()->GetGlobalId();
+-  zoom_map->SetTemporaryZoomLevel(
+-      side_panel_frame_id, blink::ZoomFactorToZoomLevel(2.0));
++  zoom_map->SetTemporaryZoomLevel(side_panel_frame_id,
++                                  blink::ZoomFactorToZoomLevel(2.0));
+   ASSERT_TRUE(base::test::RunUntil(
+       [&]() { return zoom_controller->GetZoomPercent() == 200; }));
+   const std::string zoom_issues =
+@@ -5342,8 +5330,8 @@ IN_PROC_BROWSER_TEST_F(
+                       "window.prometheusStripResponsiveIssuesForTesting()")
+           .ExtractString();
+   EXPECT_TRUE(zoom_issues.empty()) << "zoom=200% " << zoom_issues;
+-  zoom_map->SetTemporaryZoomLevel(
+-      side_panel_frame_id, blink::ZoomFactorToZoomLevel(1.0));
++  zoom_map->SetTemporaryZoomLevel(side_panel_frame_id,
++                                  blink::ZoomFactorToZoomLevel(1.0));
+ 
+   EXPECT_TRUE(content::EvalJs(side_panel_contents, R"(
+     (() => {
+@@ -5479,9 +5467,8 @@ IN_PROC_BROWSER_TEST_F(
+                   .ExtractBool());
+ }
+ 
+-IN_PROC_BROWSER_TEST_F(
+-    PrometheusWebUIBrowserTest,
+-    ControlSupervisionLifecycleMatrixAndExactCopy) {
++IN_PROC_BROWSER_TEST_F(PrometheusWebUIBrowserTest,
++                       ControlSupervisionLifecycleMatrixAndExactCopy) {
+   content::WebContents* const contents =
+       NavigateTo(chrome::kChromeUIPrometheusControlPanelURL);
+   ASSERT_TRUE(contents);
+@@ -5700,9 +5687,8 @@ IN_PROC_BROWSER_TEST_F(
+                     .ExtractString());
+ }
+ 
+-IN_PROC_BROWSER_TEST_F(
+-    PrometheusWebUIBrowserTest,
+-    ControlSupervisionActionsFocusAndStatePreservation) {
++IN_PROC_BROWSER_TEST_F(PrometheusWebUIBrowserTest,
++                       ControlSupervisionActionsFocusAndStatePreservation) {
+   content::WebContents* const contents =
+       NavigateTo(chrome::kChromeUIPrometheusControlPanelURL);
+   ASSERT_TRUE(contents);
+@@ -6174,9 +6160,8 @@ IN_PROC_BROWSER_TEST_F(
+                     .ExtractString());
+ }
+ 
+-IN_PROC_BROWSER_TEST_F(
+-    PrometheusWebUIBrowserTest,
+-    ControlSupervisionResponsiveAtContractWidthsAndZoom) {
++IN_PROC_BROWSER_TEST_F(PrometheusWebUIBrowserTest,
++                       ControlSupervisionResponsiveAtContractWidthsAndZoom) {
+   content::WebContents* const contents =
+       NavigateTo(chrome::kChromeUIPrometheusControlPanelURL);
+   ASSERT_TRUE(contents);
+@@ -6305,10 +6290,11 @@ IN_PROC_BROWSER_TEST_F(
+       return content::EvalJs(contents, "window.innerWidth").ExtractInt() ==
+              width;
+     })) << width;
+-    const std::string issues = content::EvalJs(
+-        contents,
+-        "window.prometheusControlSupervisionResponsiveIssuesForTesting()")
+-                                   .ExtractString();
++    const std::string issues =
++        content::EvalJs(
++            contents,
++            "window.prometheusControlSupervisionResponsiveIssuesForTesting()")
++            .ExtractString();
+     EXPECT_TRUE(issues.empty()) << "width=" << width << " " << issues;
+   }
+ 
+@@ -6319,10 +6305,11 @@ IN_PROC_BROWSER_TEST_F(
+   zoom_controller->SetZoomLevel(blink::ZoomFactorToZoomLevel(2.0));
+   ASSERT_TRUE(base::test::RunUntil(
+       [&]() { return zoom_controller->GetZoomPercent() == 200; }));
+-  const std::string zoom_issues = content::EvalJs(
+-      contents,
+-      "window.prometheusControlSupervisionResponsiveIssuesForTesting()")
+-                                      .ExtractString();
++  const std::string zoom_issues =
++      content::EvalJs(
++          contents,
++          "window.prometheusControlSupervisionResponsiveIssuesForTesting()")
++          .ExtractString();
+   EXPECT_TRUE(zoom_issues.empty()) << "zoom=200% " << zoom_issues;
+   zoom_controller->SetZoomLevel(blink::ZoomFactorToZoomLevel(1.0));
+ }
+@@ -6343,8 +6330,7 @@ IN_PROC_BROWSER_TEST_F(
+   ASSERT_TRUE(content::WaitForLoadStop(contents));
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return content::EvalJs(
+-               contents,
+-               "window.prometheusControlObserverCountForTesting > 0")
++               contents, "window.prometheusControlObserverCountForTesting > 0")
+         .ExtractBool();
+   }));
+   ASSERT_TRUE(content::ExecJs(contents, R"(
+@@ -6383,10 +6369,10 @@ IN_PROC_BROWSER_TEST_F(
+         !document.querySelector(
+             '#control-extension-policy input[type="radio"]');
+   )"));
+-  EXPECT_TRUE(content::EvalJs(
+-                  contents,
+-                  "window.prometheusExtensionPolicyLoadingStateForTesting")
+-                  .ExtractBool());
++  EXPECT_TRUE(
++      content::EvalJs(contents,
++                      "window.prometheusExtensionPolicyLoadingStateForTesting")
++          .ExtractBool());
+ 
+   ASSERT_TRUE(content::ExecJs(contents, R"(
+     window.prometheusInstallExtensionPolicyFixtureForTesting({
+@@ -6741,10 +6727,11 @@ IN_PROC_BROWSER_TEST_F(
+       return content::EvalJs(contents, "window.innerWidth").ExtractInt() ==
+              width;
+     })) << width;
+-    const std::string issues = content::EvalJs(
+-        contents,
+-        "window.prometheusExtensionPolicyResponsiveIssuesForTesting()")
+-                                   .ExtractString();
++    const std::string issues =
++        content::EvalJs(
++            contents,
++            "window.prometheusExtensionPolicyResponsiveIssuesForTesting()")
++            .ExtractString();
+     EXPECT_TRUE(issues.empty()) << "width=" << width << " " << issues;
+   }
+ 
+@@ -6755,11 +6742,12 @@ IN_PROC_BROWSER_TEST_F(
+   zoom_controller->SetZoomLevel(blink::ZoomFactorToZoomLevel(2.0));
+   ASSERT_TRUE(base::test::RunUntil(
+       [&]() { return zoom_controller->GetZoomPercent() == 200; }));
+-  EXPECT_TRUE(content::EvalJs(
+-                  contents,
+-                  "window.prometheusExtensionPolicyResponsiveIssuesForTesting()")
+-                  .ExtractString()
+-                  .empty());
++  EXPECT_TRUE(
++      content::EvalJs(
++          contents,
++          "window.prometheusExtensionPolicyResponsiveIssuesForTesting()")
++          .ExtractString()
++          .empty());
+   zoom_controller->SetZoomLevel(blink::ZoomFactorToZoomLevel(1.0));
+ 
+   std::string renderer_source;
+@@ -6798,12 +6786,13 @@ IN_PROC_BROWSER_TEST_F(
+             stylesheet_source.find("--prometheus-policy-filled-text: #1f1a17"));
+ }
+ 
+-IN_PROC_BROWSER_TEST_F(
+-    PrometheusExtensionConfirmationBrowserTest,
+-    SafeDefaultEscapePrivateCopyAndSingleReply) {
++IN_PROC_BROWSER_TEST_F(PrometheusExtensionConfirmationBrowserTest,
++                       SafeDefaultEscapePrivateCopyAndSingleReply) {
+   ASSERT_TRUE(prometheus::ExtensionInteractConfirmationImplementedForTesting());
+   prometheus::PrometheusExtensionInteractDialogModel model;
+   model.extension_name = "Fixture Extension";
++  model.extension_id_suffix = "mnopab";
++  model.install_source = prometheus::ExtensionPolicySource::kWebStore;
+   int replies = 0;
+   bool accepted = true;
+   ASSERT_TRUE(prometheus::ShowPrometheusExtensionInteractDialog(
+@@ -6814,17 +6803,19 @@ IN_PROC_BROWSER_TEST_F(
+             *accepted = result;
+           },
+           &replies, &accepted)));
+-  views::Widget* widget =
+-      prometheus::PrometheusRuntimeDialogWidgetForTesting();
++  views::Widget* widget = prometheus::PrometheusRuntimeDialogWidgetForTesting();
+   ASSERT_TRUE(widget);
+-  views::DialogDelegate* dialog =
+-      widget->widget_delegate()->AsDialogDelegate();
++  views::DialogDelegate* dialog = widget->widget_delegate()->AsDialogDelegate();
+   ASSERT_TRUE(dialog);
+-  EXPECT_EQ(prometheus::PrometheusRuntimeDialogKind::
+-                kExtensionInteractConfirmation,
+-            prometheus::PrometheusRuntimeDialogKindForTesting());
+-  EXPECT_EQ(u"Allow Agent interaction with Fixture Extension?",
++  EXPECT_EQ(
++      prometheus::PrometheusRuntimeDialogKind::kExtensionInteractConfirmation,
++      prometheus::PrometheusRuntimeDialogKindForTesting());
++  EXPECT_EQ(u"Allow Agent interaction with Fixture Extension [mnopab]?",
+             dialog->GetWindowTitle());
++  const std::u16string regular_copy = CollectLabelText(widget->GetRootView());
++  EXPECT_NE(std::u16string::npos, regular_copy.find(u"ID suffix\nmnopab"));
++  EXPECT_NE(std::u16string::npos,
++            regular_copy.find(u"Install source\nChrome Web Store"));
+   EXPECT_EQ(u"Allow interaction",
+             dialog->GetDialogButtonLabel(ui::mojom::DialogButton::kOk));
+   EXPECT_EQ(u"Keep current access",
+@@ -6855,9 +6846,71 @@ IN_PROC_BROWSER_TEST_F(
+   dialog = widget->widget_delegate()->AsDialogDelegate();
+   ASSERT_TRUE(dialog);
+   EXPECT_EQ(
+-      u"Allow Agent interaction with Fixture Extension in Private windows?",
++      u"Allow Agent interaction with Fixture Extension [mnopab] in Private "
++      u"windows?",
+       dialog->GetWindowTitle());
+   dialog->AcceptDialog();
+   ASSERT_TRUE(base::test::RunUntil([&]() { return replies == 1; }));
+   EXPECT_TRUE(accepted);
+ }
++
++IN_PROC_BROWSER_TEST_F(PrometheusExtensionConfirmationBrowserTest,
++                       DuplicateNamesAndBidiCannotObscureBrowserOwnedIdentity) {
++  auto show_and_collect = [&](const std::string& name,
++                              const std::string& suffix,
++                              prometheus::ExtensionPolicySource source) {
++    prometheus::PrometheusExtensionInteractDialogModel model{
++        .extension_name = name,
++        .extension_id_suffix = suffix,
++        .install_source = source,
++    };
++    const bool shown = prometheus::ShowPrometheusExtensionInteractDialog(
++        browser(), model, base::BindOnce([](bool) {}));
++    EXPECT_TRUE(shown);
++    if (!shown) {
++      return std::pair<std::u16string, std::u16string>();
++    }
++    views::Widget* const widget =
++        prometheus::PrometheusRuntimeDialogWidgetForTesting();
++    EXPECT_TRUE(widget);
++    if (!widget) {
++      return std::pair<std::u16string, std::u16string>();
++    }
++    views::DialogDelegate* const dialog =
++        widget->widget_delegate()->AsDialogDelegate();
++    EXPECT_TRUE(dialog);
++    if (!dialog) {
++      return std::pair<std::u16string, std::u16string>();
++    }
++    std::pair<std::u16string, std::u16string> rendered{
++        dialog->GetWindowTitle(), CollectLabelText(widget->GetRootView())};
++    dialog->CancelDialog();
++    return rendered;
++  };
++
++  const auto first =
++      show_and_collect("Duplicate Manager", "aaaaaa",
++                       prometheus::ExtensionPolicySource::kWebStore);
++  const auto second =
++      show_and_collect("Duplicate Manager", "pppppp",
++                       prometheus::ExtensionPolicySource::kUnpacked);
++  EXPECT_NE(first.first, second.first);
++  EXPECT_NE(std::u16string::npos, first.second.find(u"ID suffix\naaaaaa"));
++  EXPECT_NE(std::u16string::npos,
++            first.second.find(u"Install source\nChrome Web Store"));
++  EXPECT_NE(std::u16string::npos, second.second.find(u"ID suffix\npppppp"));
++  EXPECT_NE(std::u16string::npos,
++            second.second.find(u"Install source\nUnpacked"));
++
++  const auto bidi = show_and_collect(
++      "Trusted Manager\xE2\x80\xAE"
++      "resrever",
++      "abcdep", prometheus::ExtensionPolicySource::kPolicy);
++  EXPECT_EQ(std::u16string::npos,
++            bidi.first.find(static_cast<char16_t>(0x202e)));
++  EXPECT_EQ(std::u16string::npos,
++            bidi.second.find(static_cast<char16_t>(0x202e)));
++  EXPECT_NE(std::u16string::npos, bidi.first.find(u"[abcdep]"));
++  EXPECT_NE(std::u16string::npos, bidi.second.find(u"ID suffix\nabcdep"));
++  EXPECT_NE(std::u16string::npos, bidi.second.find(u"Install source\nPolicy"));
++}
+-- 
+2.54.0 (Apple Git-157)
+

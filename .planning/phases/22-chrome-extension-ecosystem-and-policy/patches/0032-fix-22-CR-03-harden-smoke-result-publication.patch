@@ -1,0 +1,495 @@
+From 1d2254916845637ece80df5aab246b064bf9ee41 Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 10:01:36 -0500
+Subject: [PATCH 32/38] fix(22): CR-03 harden smoke result publication
+
+---
+ .../prometheus_extension_smoke_bootstrap.cc   | 117 ++++++++++-
+ .../prometheus_extension_smoke_bootstrap.h    |  36 ++++
+ ...heus_extension_smoke_bootstrap_unittest.cc | 189 ++++++++++++++++++
+ .../prometheus_extension_smoke_controller.cc  |  19 +-
+ 4 files changed, 342 insertions(+), 19 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.cc b/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.cc
+index aed586cbf2..224f337d57 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.cc
+@@ -31,6 +31,8 @@ namespace prometheus {
+ namespace {
+ 
+ constexpr int kRequiredFilePermissions = 0600;
++constexpr int kRequiredResultDirectoryPermissions = 0700;
++constexpr size_t kResultWriteAttempts = 2;
+ constexpr std::array<std::string_view, 4> kSchemaKeys = {
+     "schema_version", "fixture_path", "fixture_sha256", "result_path"};
+ constexpr char kManifestFileName[] = "manifest.json";
+@@ -287,6 +289,65 @@ std::optional<std::string> ReadFixtureFile(const base::FilePath& path,
+ #endif
+ }
+ 
++base::File CreateExclusiveResultFile(const base::FilePath& path) {
++  return base::File(path, base::File::FLAG_CREATE | base::File::FLAG_WRITE |
++                              base::File::FLAG_NO_FOLLOW);
++}
++
++bool PrepareResultFile(base::File* file) {
++#if BUILDFLAG(IS_POSIX)
++  if (!file || !file->IsValid() ||
++      fchmod(file->GetPlatformFile(), kRequiredFilePermissions) != 0) {
++    return false;
++  }
++  base::stat_wrapper_t information;
++  return base::File::Fstat(file->GetPlatformFile(), &information) == 0 &&
++         S_ISREG(information.st_mode) && information.st_uid == geteuid() &&
++         (information.st_mode & 0777) == kRequiredFilePermissions;
++#else
++  return false;
++#endif
++}
++
++bool WriteCompleteResult(base::File* file, std::string_view contents) {
++  return file && file->IsValid() &&
++         file->WriteAtCurrentPosAndCheck(base::as_byte_span(contents));
++}
++
++bool FlushResult(base::File* file) {
++  return file && file->IsValid() && file->Flush();
++}
++
++bool ResultPathMatchesCreatedFile(const base::FilePath& path,
++                                  base::File* file) {
++#if BUILDFLAG(IS_POSIX)
++  base::stat_wrapper_t created;
++  base::stat_wrapper_t current;
++  return file && file->IsValid() &&
++         base::File::Fstat(file->GetPlatformFile(), &created) == 0 &&
++         base::File::Lstat(path, &current) == 0 &&
++         created.st_dev == current.st_dev && created.st_ino == current.st_ino &&
++         S_ISREG(current.st_mode) && current.st_uid == geteuid() &&
++         (current.st_mode & 0777) == kRequiredFilePermissions;
++#else
++  return false;
++#endif
++}
++
++void DeleteCreatedResult(const base::FilePath& path, base::File* file) {
++#if BUILDFLAG(IS_POSIX)
++  base::stat_wrapper_t created;
++  base::stat_wrapper_t current;
++  if (!file || !file->IsValid() ||
++      base::File::Fstat(file->GetPlatformFile(), &created) != 0 ||
++      base::File::Lstat(path, &current) != 0 ||
++      created.st_dev != current.st_dev || created.st_ino != current.st_ino) {
++    return;
++  }
++  base::DeleteFile(path);
++#endif
++}
++
+ }  // namespace
+ 
+ PrometheusExtensionSmokeBootstrap::PrometheusExtensionSmokeBootstrap() =
+@@ -426,13 +487,16 @@ PrometheusExtensionSmokeBootstrapResult PrometheusExtensionSmokeBootstrap::Creat
+   }
+   const std::optional<PrometheusExtensionSmokeBootstrapFileFacts>
+       existing_result_facts = file_access.inspect.Run(*result_path);
+-  if (existing_result_facts && existing_result_facts->is_symbolic_link) {
++  if (existing_result_facts) {
+     return PrometheusExtensionSmokeBootstrapResult::kResultPathDenied;
+   }
+   const std::optional<PrometheusExtensionSmokeBootstrapFileFacts> parent_facts =
+       file_access.inspect.Run(result_path->DirName());
+   if (!parent_facts || !parent_facts->is_directory ||
+-      parent_facts->is_symbolic_link) {
++      parent_facts->is_symbolic_link ||
++      !parent_facts->is_owned_by_current_user ||
++      parent_facts->posix_permissions !=
++          kRequiredResultDirectoryPermissions) {
+     return PrometheusExtensionSmokeBootstrapResult::kResultPathDenied;
+   }
+ 
+@@ -461,4 +525,53 @@ CreatePrometheusExtensionSmokeFixtureAccess() {
+   };
+ }
+ 
++PrometheusExtensionSmokeResultFileOperations
++CreatePrometheusExtensionSmokeResultFileOperations() {
++  return {
++      .create = base::BindRepeating(&CreateExclusiveResultFile),
++      .prepare = base::BindRepeating(&PrepareResultFile),
++      .write = base::BindRepeating(&WriteCompleteResult),
++      .flush = base::BindRepeating(&FlushResult),
++  };
++}
++
++bool WritePrometheusExtensionSmokeResultFile(
++    const base::FilePath& path,
++    std::string_view contents) {
++  return WritePrometheusExtensionSmokeResultFileForTesting(
++      path, contents, CreatePrometheusExtensionSmokeResultFileOperations(),
++      kResultWriteAttempts);
++}
++
++bool WritePrometheusExtensionSmokeResultFileForTesting(
++    const base::FilePath& path,
++    std::string_view contents,
++    const PrometheusExtensionSmokeResultFileOperations& operations,
++    size_t max_attempts) {
++  if (path.empty() || contents.empty() || max_attempts == 0u ||
++      !operations.create || !operations.prepare || !operations.write ||
++      !operations.flush) {
++    return false;
++  }
++
++  base::ScopedAllowBlockingForTesting allow_blocking;
++  base::File file = operations.create.Run(path);
++  if (!file.IsValid()) {
++    return false;
++  }
++  for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
++    if (!file.SetLength(0) || file.Seek(base::File::FROM_BEGIN, 0) != 0) {
++      break;
++    }
++    if (operations.prepare.Run(&file) &&
++        operations.write.Run(&file, contents) &&
++        operations.flush.Run(&file) &&
++        ResultPathMatchesCreatedFile(path, &file)) {
++      return true;
++    }
++  }
++  DeleteCreatedResult(path, &file);
++  return false;
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.h b/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.h
+index ab06516f32..3a4435be0f 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.h
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.h
+@@ -10,8 +10,10 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
+ #include "base/command_line.h"
++#include "base/files/file.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+ 
+@@ -85,6 +87,24 @@ struct PrometheusExtensionSmokeFixtureAccess {
+   ReadCallback read;
+ };
+ 
++// Descriptor-based operations used by the exclusive result writer. The
++// production factory opens with O_EXCL/O_NOFOLLOW, applies and verifies 0600
++// on the descriptor, performs an exact write, and flushes before success. Tests
++// can replace one operation to exercise bounded retry and cleanup paths.
++struct PrometheusExtensionSmokeResultFileOperations {
++  using CreateCallback =
++      base::RepeatingCallback<base::File(const base::FilePath&)>;
++  using PrepareCallback = base::RepeatingCallback<bool(base::File*)>;
++  using WriteCallback =
++      base::RepeatingCallback<bool(base::File*, std::string_view)>;
++  using FlushCallback = base::RepeatingCallback<bool(base::File*)>;
++
++  CreateCallback create;
++  PrepareCallback prepare;
++  WriteCallback write;
++  FlushCallback flush;
++};
++
+ // Validates and holds the closed launch-time configuration for the Phase 22
+ // built-app extension lifecycle smoke: which fixture directory to load
+ // unpacked, its expected manifest.json SHA-256, and where to write the
+@@ -129,6 +149,22 @@ CreatePrometheusExtensionSmokeBootstrapFileAccess();
+ PrometheusExtensionSmokeFixtureAccess
+ CreatePrometheusExtensionSmokeFixtureAccess();
+ 
++PrometheusExtensionSmokeResultFileOperations
++CreatePrometheusExtensionSmokeResultFileOperations();
++
++// Writes a result only to a previously absent path. Success means an exclusive
++// no-follow descriptor was verified as a current-user regular file at 0600,
++// the complete payload was written, and Flush() succeeded. Failed attempts are
++// retried on the same descriptor and the incomplete entry is removed.
++bool WritePrometheusExtensionSmokeResultFile(
++    const base::FilePath& path,
++    std::string_view contents);
++bool WritePrometheusExtensionSmokeResultFileForTesting(
++    const base::FilePath& path,
++    std::string_view contents,
++    const PrometheusExtensionSmokeResultFileOperations& operations,
++    size_t max_attempts);
++
+ }  // namespace prometheus
+ 
+ #endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_EXTENSION_SMOKE_BOOTSTRAP_H_
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap_unittest.cc b/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap_unittest.cc
+index 57a039f70d..7a535df0d4 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_bootstrap_unittest.cc
+@@ -12,7 +12,10 @@
+ #include <utility>
+ 
+ #include "base/command_line.h"
++#include "base/containers/span.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -438,6 +441,32 @@ TEST_F(PrometheusExtensionSmokeBootstrapTest, ExistingResultSymlinkIsDenied) {
+            CreateWithConfig(config_contents_));
+ }
+ 
++TEST_F(PrometheusExtensionSmokeBootstrapTest,
++       ExistingRegularResultIsDeniedWithoutReplacement) {
++  file_facts_[result_path_.value()] = {
++      .is_regular_file = true,
++      .is_directory = false,
++      .is_symbolic_link = false,
++      .is_owned_by_current_user = true,
++      .posix_permissions = 0600,
++      .size = 17,
++  };
++  EXPECT_EQ(PrometheusExtensionSmokeBootstrapResult::kResultPathDenied,
++            CreateWithConfig(config_contents_));
++}
++
++TEST_F(PrometheusExtensionSmokeBootstrapTest,
++       ResultParentMustBeOwnerOnlyAndCurrentUserOwned) {
++  file_facts_[result_path_.DirName().value()].posix_permissions = 0755;
++  EXPECT_EQ(PrometheusExtensionSmokeBootstrapResult::kResultPathDenied,
++            CreateWithConfig(config_contents_));
++
++  file_facts_[result_path_.DirName().value()] = DirectoryFacts();
++  file_facts_[result_path_.DirName().value()].is_owned_by_current_user = false;
++  EXPECT_EQ(PrometheusExtensionSmokeBootstrapResult::kResultPathDenied,
++            CreateWithConfig(config_contents_));
++}
++
+ TEST_F(PrometheusExtensionSmokeBootstrapTest, ValidConfigIsApplied) {
+   EXPECT_EQ(PrometheusExtensionSmokeBootstrapResult::kApplied,
+            CreateWithConfig(config_contents_));
+@@ -457,5 +486,165 @@ TEST_F(PrometheusExtensionSmokeBootstrapTest, NullBootstrapOutParamIsFileDenied)
+                file_access_, fixture_access_, nullptr));
+ }
+ 
++class PrometheusExtensionSmokeResultWriterTest : public testing::Test {
++ public:
++  void SetUp() override {
++    ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
++    ASSERT_TRUE(base::SetPosixFilePermissions(temp_dir_.GetPath(), 0700));
++    result_path_ = temp_dir_.GetPath().AppendASCII("result.json");
++  }
++
++ protected:
++  std::string ReadResult() const {
++    std::string contents;
++    EXPECT_TRUE(base::ReadFileToString(result_path_, &contents));
++    return contents;
++  }
++
++  void ExpectSecureResult(std::string_view expected) const {
++    EXPECT_EQ(expected, ReadResult());
++    int permissions = 0;
++    ASSERT_TRUE(base::GetPosixFilePermissions(result_path_, &permissions));
++    EXPECT_EQ(0600, permissions);
++  }
++
++  base::ScopedTempDir temp_dir_;
++  base::FilePath result_path_;
++};
++
++TEST_F(PrometheusExtensionSmokeResultWriterTest,
++       WritesExactOwnerOnlyResultAndNeverClobbers) {
++  constexpr std::string_view kFirst = R"({"outcome":"succeeded"})";
++  constexpr std::string_view kSecond = R"({"outcome":"replacement"})";
++  ASSERT_TRUE(WritePrometheusExtensionSmokeResultFile(result_path_, kFirst));
++  ExpectSecureResult(kFirst);
++
++  EXPECT_FALSE(WritePrometheusExtensionSmokeResultFile(result_path_, kSecond));
++  ExpectSecureResult(kFirst);
++}
++
++TEST_F(PrometheusExtensionSmokeResultWriterTest,
++       SymlinkInsertedBeforeOpenCannotModifyTarget) {
++  const base::FilePath victim =
++      temp_dir_.GetPath().AppendASCII("victim.json");
++  ASSERT_TRUE(base::WriteFile(victim, "untouched"));
++  ASSERT_TRUE(base::CreateSymbolicLink(victim, result_path_));
++
++  EXPECT_FALSE(
++      WritePrometheusExtensionSmokeResultFile(result_path_, "attacker-data"));
++  std::string victim_contents;
++  ASSERT_TRUE(base::ReadFileToString(victim, &victim_contents));
++  EXPECT_EQ("untouched", victim_contents);
++  EXPECT_TRUE(base::IsLink(result_path_));
++}
++
++TEST_F(PrometheusExtensionSmokeResultWriterTest,
++       ReplacementAfterOpenIsDetectedWithoutFollowingIt) {
++  const base::FilePath victim =
++      temp_dir_.GetPath().AppendASCII("late-victim.json");
++  ASSERT_TRUE(base::WriteFile(victim, "late-untouched"));
++  auto operations = CreatePrometheusExtensionSmokeResultFileOperations();
++  auto production_flush = operations.flush;
++  operations.flush = base::BindRepeating(
++      [](const base::FilePath* result_path, const base::FilePath* victim_path,
++         PrometheusExtensionSmokeResultFileOperations::FlushCallback
++             production,
++         base::File* file) {
++        if (!production.Run(file) || !base::DeleteFile(*result_path)) {
++          return false;
++        }
++        return base::CreateSymbolicLink(*victim_path, *result_path);
++      },
++      &result_path_, &victim, production_flush);
++
++  EXPECT_FALSE(WritePrometheusExtensionSmokeResultFileForTesting(
++      result_path_, "never-followed", operations, 1));
++  std::string victim_contents;
++  ASSERT_TRUE(base::ReadFileToString(victim, &victim_contents));
++  EXPECT_EQ("late-untouched", victim_contents);
++  EXPECT_TRUE(base::IsLink(result_path_));
++}
++
++TEST_F(PrometheusExtensionSmokeResultWriterTest,
++       RetriesPrepareWriteAndFlushFailuresOnSameExclusiveFile) {
++  constexpr std::string_view kPayload = R"({"bounded":"result"})";
++
++  {
++    auto operations = CreatePrometheusExtensionSmokeResultFileOperations();
++    auto production_prepare = operations.prepare;
++    int prepare_calls = 0;
++    operations.prepare = base::BindRepeating(
++        [](int* calls,
++           PrometheusExtensionSmokeResultFileOperations::PrepareCallback
++               production,
++           base::File* file) {
++          return ++*calls > 1 && production.Run(file);
++        },
++        &prepare_calls, production_prepare);
++    ASSERT_TRUE(WritePrometheusExtensionSmokeResultFileForTesting(
++        result_path_, kPayload, operations, 2));
++    EXPECT_EQ(2, prepare_calls);
++    ExpectSecureResult(kPayload);
++    ASSERT_TRUE(base::DeleteFile(result_path_));
++  }
++
++  {
++    auto operations = CreatePrometheusExtensionSmokeResultFileOperations();
++    auto production_write = operations.write;
++    int write_calls = 0;
++    operations.write = base::BindRepeating(
++        [](int* calls,
++           PrometheusExtensionSmokeResultFileOperations::WriteCallback
++               production,
++           base::File* file, std::string_view contents) {
++          if (++*calls == 1) {
++            EXPECT_TRUE(file->WriteAtCurrentPosAndCheck(
++                base::as_byte_span(contents.substr(0, 3))));
++            return false;
++          }
++          return production.Run(file, contents);
++        },
++        &write_calls, production_write);
++    ASSERT_TRUE(WritePrometheusExtensionSmokeResultFileForTesting(
++        result_path_, kPayload, operations, 2));
++    EXPECT_EQ(2, write_calls);
++    ExpectSecureResult(kPayload);
++    ASSERT_TRUE(base::DeleteFile(result_path_));
++  }
++
++  {
++    auto operations = CreatePrometheusExtensionSmokeResultFileOperations();
++    auto production_flush = operations.flush;
++    int flush_calls = 0;
++    operations.flush = base::BindRepeating(
++        [](int* calls,
++           PrometheusExtensionSmokeResultFileOperations::FlushCallback
++               production,
++           base::File* file) {
++          return ++*calls > 1 && production.Run(file);
++        },
++        &flush_calls, production_flush);
++    ASSERT_TRUE(WritePrometheusExtensionSmokeResultFileForTesting(
++        result_path_, kPayload, operations, 2));
++    EXPECT_EQ(2, flush_calls);
++    ExpectSecureResult(kPayload);
++  }
++}
++
++TEST_F(PrometheusExtensionSmokeResultWriterTest,
++       PermanentShortWriteRemovesPartialEntry) {
++  auto operations = CreatePrometheusExtensionSmokeResultFileOperations();
++  operations.write = base::BindRepeating(
++      [](base::File* file, std::string_view contents) {
++        EXPECT_TRUE(file->WriteAtCurrentPosAndCheck(
++            base::as_byte_span(contents.substr(0, 1))));
++        return false;
++      });
++
++  EXPECT_FALSE(WritePrometheusExtensionSmokeResultFileForTesting(
++      result_path_, "complete-result", operations, 2));
++  EXPECT_FALSE(base::PathExists(result_path_));
++}
++
+ }  // namespace
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc b/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
+index 114d083364..0e2c5faa94 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
+@@ -7,18 +7,13 @@
+ #include <set>
+ #include <utility>
+ 
+-#include "base/containers/span.h"
+-#include "base/files/file.h"
+-#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+-#include "base/threading/thread_restrictions.h"
+ #include "base/time/time.h"
+-#include "build/build_config.h"
+ #include "chrome/browser/extensions/extension_uninstall_dialog.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service_factory.h"
+@@ -1666,7 +1661,6 @@ void PrometheusExtensionSmokeController::WriteResult(
+   if (result_written_ || !bootstrap_) {
+     return;
+   }
+-  result_written_ = true;
+ 
+   base::DictValue record;
+   record.Set("schema_version", 1);
+@@ -1688,17 +1682,8 @@ void PrometheusExtensionSmokeController::WriteResult(
+     return;
+   }
+ 
+-  base::ScopedAllowBlockingForTesting allow_blocking;
+-  base::File result_file(
+-      bootstrap_->result_path(),
+-      base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
+-  if (!result_file.IsValid()) {
+-    return;
+-  }
+-  result_file.WriteAtCurrentPos(base::as_byte_span(json));
+-#if BUILDFLAG(IS_POSIX)
+-  base::SetPosixFilePermissions(bootstrap_->result_path(), 0600);
+-#endif
++  result_written_ = WritePrometheusExtensionSmokeResultFile(
++      bootstrap_->result_path(), json);
+ }
+ 
+ content::WebContents* PrometheusExtensionSmokeController::ManagerWebContents()
+-- 
+2.54.0 (Apple Git-157)
+

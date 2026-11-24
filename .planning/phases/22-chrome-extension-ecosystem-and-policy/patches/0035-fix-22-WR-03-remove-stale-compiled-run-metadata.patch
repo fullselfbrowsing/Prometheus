@@ -1,0 +1,289 @@
+From e552462f75d2eb99bcb0374f38334c3da88881e4 Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 10:55:52 -0500
+Subject: [PATCH 35/38] fix(22): WR-03 remove stale compiled run metadata
+
+---
+ ...metheus_extension_compatibility_catalog.cc | 60 ++++++-------------
+ ...ometheus_extension_compatibility_catalog.h | 23 ++-----
+ ...xtension_compatibility_catalog_unittest.cc | 20 ++++++-
+ 3 files changed, 41 insertions(+), 62 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc
+index b529452309..365c9f5ee2 100644
+--- a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc
++++ b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc
+@@ -17,19 +17,14 @@ namespace prometheus {
+ 
+ namespace {
+ 
+-// Evidence snapshot captured from the exact fixture run recorded in every
+-// row's `evidence_artifact` (see `PrometheusExtensionFixturesBrowserTest` in
+-// prometheus_extension_fixtures_browsertest.cc). Every row is loaded through
+-// the same developer-mode unpacked path; no row implies Chrome Web Store or
+-// Manifest V2 support. Regenerating `22-COMPATIBILITY.json`/`.md` from a
+-// fresh fixture run must agree with these constants, and
+-// verify-phase-22-extension-fixtures.sh statically enforces that the
+-// `fixture_sha256` values below match the checked-in fixture manifests.
++// Every row is loaded through the same developer-mode unpacked path; no row
++// implies Chrome Web Store or Manifest V2 support. Exact run metadata belongs
++// to the generated 22-COMPATIBILITY.json artifact, so this compiled catalog
++// cannot make a stale build, revision, or verification-time claim.
+ inline constexpr std::string_view kInstallSourceUnpacked =
+     "Developer mode (unpacked)";
+-inline constexpr std::string_view kPrometheusBuild = "151.0.7898.0";
+-inline constexpr std::string_view kChromiumRevision = "cdaff22b49";
+-inline constexpr std::string_view kLastVerified = "2026-07-29T14:56:28Z";
++inline constexpr std::string_view kGeneratedEvidenceReference =
++    "See generated 22-COMPATIBILITY.json";
+ // Kept short deliberately: the WebUI renderer bounds the projected
+ // `limitation` field to 160 bytes (see `controlExtensionText` in
+ // prometheus_webui.js) and silently falls back to a generic placeholder if a
+@@ -51,14 +46,12 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "168be8a502fe1b68313838c249108729a45db63f131ee104ac86171e95ad8ceb",
+             .manifest_version = 3,
+             .install_source = kInstallSourceUnpacked,
+-            .prometheus_build = kPrometheusBuild,
+-            .chromium_revision = kChromiumRevision,
+             .regular_mode_exercised = true,
+             .private_mode_exercised = false,
+             .actions_exercised =
+-                "Unpacked load; popup/options visibility; bounded DOM read; "
+-                "Blocked/Read only/Interact admission matrix; execute_js "
+-                "denial.",
++                "Native action popup; local control-panel grants and "
++                "identity confirmation; Agent read and typed action; "
++                "execute_js denial.",
+             .result = ExtensionCompatibilityResult::kVerified,
+             .limitation =
+                 "Synthetic values only; no vault, session, or gateway "
+@@ -67,7 +60,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "chrome/browser/prometheus/prometheus_extension_fixtures_"
+                 "browsertest.cc:PrometheusExtensionFixturesBrowserTest."
+                 "PasswordManagerLikeLifecycleAndIsolation",
+-            .last_verified = kLastVerified,
+         },
+         {
+             .category = ExtensionCompatibilityCategory::kAdBlocker,
+@@ -79,8 +71,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "4f974c054329ff399658173564e428a364383ec363cfac1b68fc55bca1d0713a",
+             .manifest_version = 3,
+             .install_source = kInstallSourceUnpacked,
+-            .prometheus_build = kPrometheusBuild,
+-            .chromium_revision = kChromiumRevision,
+             .regular_mode_exercised = true,
+             .private_mode_exercised = true,
+             .actions_exercised =
+@@ -95,7 +85,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "chrome/browser/prometheus/prometheus_extension_fixtures_"
+                 "browsertest.cc:PrometheusExtensionFixturesBrowserTest."
+                 "AdBlockerLifecycleAndPermissionIsolation",
+-            .last_verified = kLastVerified,
+         },
+         {
+             .category =
+@@ -108,8 +97,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "205766cc3f0129180a0906be45ef93522f1ed66c573d9f054e0180a9ef37a872",
+             .manifest_version = 3,
+             .install_source = kInstallSourceUnpacked,
+-            .prometheus_build = kPrometheusBuild,
+-            .chromium_revision = kChromiumRevision,
+             .regular_mode_exercised = true,
+             .private_mode_exercised = false,
+             .actions_exercised =
+@@ -124,7 +111,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "chrome/browser/prometheus/prometheus_extension_fixtures_"
+                 "browsertest.cc:PrometheusExtensionFixturesBrowserTest."
+                 "ProductivityContentScriptRoutingAndIsolation",
+-            .last_verified = kLastVerified,
+         },
+         {
+             .category = ExtensionCompatibilityCategory::kSidePanelTooling,
+@@ -136,13 +122,11 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "35b459740bbe2c0f397fe5b314bc61afb9b16c86036419e9a84b437e3327a610",
+             .manifest_version = 3,
+             .install_source = kInstallSourceUnpacked,
+-            .prometheus_build = kPrometheusBuild,
+-            .chromium_revision = kChromiumRevision,
+             .regular_mode_exercised = true,
+             .private_mode_exercised = false,
+             .actions_exercised =
+-                "Unpacked load; active visible side panel accepted for "
+-                "routing; inactive/hidden panel and DevTools contexts "
++                "Native side panel; local control-panel grants and identity "
++                "confirmation; Agent read and typed action; closed panel "
+                 "denied.",
+             .result = ExtensionCompatibilityResult::kVerified,
+             .limitation =
+@@ -151,7 +135,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "chrome/browser/prometheus/prometheus_extension_fixtures_"
+                 "browsertest.cc:PrometheusExtensionFixturesBrowserTest."
+                 "SidePanelToolingVisibilityAndIsolation",
+-            .last_verified = kLastVerified,
+         },
+         {
+             .category = ExtensionCompatibilityCategory::kDeveloperWorkflow,
+@@ -163,14 +146,12 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "eceeefa89e88a1ee09d62c2805ba77b6384d64ee541b9f54e6df2b28d4b3aad8",
+             .manifest_version = 3,
+             .install_source = kInstallSourceUnpacked,
+-            .prometheus_build = kPrometheusBuild,
+-            .chromium_revision = kChromiumRevision,
+             .regular_mode_exercised = true,
+             .private_mode_exercised = false,
+             .actions_exercised =
+-                "Unpacked load; manual reload; disable; enable; uninstall "
+-                "lifecycle; background service worker confirmed denied as "
+-                "Agent-routable.",
++                "Unpacked load; reload, disable, enable, and uninstall; "
++                "visible options read through Agent routing; inactive tab "
++                "denied.",
+             .result = ExtensionCompatibilityResult::kVerified,
+             .limitation =
+                 "Background/service worker stays outside the Agent route "
+@@ -179,7 +160,6 @@ constexpr std::array<ExtensionCompatibilityRow,
+                 "chrome/browser/prometheus/prometheus_extension_fixtures_"
+                 "browsertest.cc:PrometheusExtensionFixturesBrowserTest."
+                 "DeveloperWorkflowLifecycleAndWorkerIsolation",
+-            .last_verified = kLastVerified,
+         },
+     }};
+ 
+@@ -239,10 +219,8 @@ base::DictValue ExtensionCompatibilityRowToValue(
+   value.Set("manifest", ManifestVersionLabel(row.manifest_version));
+   value.Set("source", row.install_source);
+   value.Set("behaviors", row.actions_exercised);
+-  value.Set("revision", base::StrCat({"Prometheus ", row.prometheus_build,
+-                                      " (Chromium ", row.chromium_revision,
+-                                      ")"}));
+-  value.Set("last_verified", row.last_verified);
++  value.Set("revision", kGeneratedEvidenceReference);
++  value.Set("last_verified", kGeneratedEvidenceReference);
+   value.Set("limitation", base::StrCat({row.limitation, kLimitationSuffix}));
+   return value;
+ }
+@@ -266,10 +244,8 @@ bool IsClosedExtensionCompatibilityCatalog() {
+   for (const ExtensionCompatibilityRow& row : catalog) {
+     if (row.category_key.empty() || row.category_label.empty() ||
+         row.fixture_name.empty() || row.fixture_version.empty() ||
+-        row.install_source.empty() || row.prometheus_build.empty() ||
+-        row.chromium_revision.empty() || row.actions_exercised.empty() ||
+-        row.limitation.empty() || row.evidence_artifact.empty() ||
+-        row.last_verified.empty()) {
++        row.install_source.empty() || row.actions_exercised.empty() ||
++        row.limitation.empty() || row.evidence_artifact.empty()) {
+       return false;
+     }
+     if (row.manifest_version != 3) {
+diff --git a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.h b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.h
+index 4de54f1de1..4948d3c73f 100644
+--- a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.h
++++ b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.h
+@@ -16,8 +16,7 @@ namespace prometheus {
+ 
+ // Closed bounded result vocabulary for representative extension-category
+ // compatibility evidence. There is no "generally supported" value: every
+-// result is scoped to the exact fixture/version/build/revision recorded
+-// alongside it.
++// result is scoped to the exact fixture/version and retained browser test.
+ enum class ExtensionCompatibilityResult {
+   kVerified,
+   kDegraded,
+@@ -38,13 +37,11 @@ enum class ExtensionCompatibilityCategory {
+ inline constexpr size_t kExtensionCompatibilityCatalogSize = 5;
+ inline constexpr size_t kExtensionCompatibilitySha256HexLength = 64;
+ 
+-// One closed, bounded evidence row. Every field is a fixed compile-time
+-// constant baked from the last exact fixture proof (see
+-// `prometheus_extension_fixtures_browsertest.cc`); nothing here is derived
+-// from live user data, network state, or renderer/MCP input. Regenerating
+-// `22-COMPATIBILITY.json`/`.md` from a fresh fixture run and this catalog must
+-// agree, and `verify-phase-22-extension-fixtures.sh` statically enforces that
+-// agreement for `fixture_sha256`.
++// One closed, bounded fixture-contract row. Mutable run metadata is
++// intentionally absent: exact build, revision, timestamp, and observed result
++// live only in the freshly generated `22-COMPATIBILITY.json` evidence record.
++// Nothing here is derived from live user data, network state, or renderer/MCP
++// input.
+ struct ExtensionCompatibilityRow {
+   ExtensionCompatibilityCategory category =
+       ExtensionCompatibilityCategory::kPasswordManagerLike;
+@@ -72,12 +69,6 @@ struct ExtensionCompatibilityRow {
+   // may claim Chrome Web Store support.
+   std::string_view install_source;
+ 
+-  // Exact Prometheus/Chromium build and nested source revision this evidence
+-  // was captured against (see chrome/VERSION and the nested git HEAD at
+-  // capture time).
+-  std::string_view prometheus_build;
+-  std::string_view chromium_revision;
+-
+   // Whether the browser test evidence exercised the extension while resolving
+   // Agent policy in a regular profile / an explicit Private (OTR) profile
+   // check, respectively. Only rows whose browser test actually calls
+@@ -94,8 +85,6 @@ struct ExtensionCompatibilityRow {
+   // Qualified `file.cc:Suite.Test` pointer to the exact retained evidence.
+   std::string_view evidence_artifact;
+ 
+-  // ISO-8601 UTC timestamp of the fixture run this row reflects.
+-  std::string_view last_verified;
+ };
+ 
+ // Returns the closed, bounded, exactly-five-row acceptance catalog in fixed
+diff --git a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog_unittest.cc b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog_unittest.cc
+index bb1e5942fe..e56b7e2bb3 100644
+--- a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog_unittest.cc
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+ #include "base/values.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -113,11 +114,8 @@ TEST(PrometheusExtensionCompatibilityCatalogTest,
+     EXPECT_FALSE(row.fixture_name.empty());
+     EXPECT_FALSE(row.fixture_version.empty());
+     EXPECT_FALSE(row.install_source.empty());
+-    EXPECT_FALSE(row.prometheus_build.empty());
+-    EXPECT_FALSE(row.chromium_revision.empty());
+     EXPECT_FALSE(row.actions_exercised.empty());
+     EXPECT_FALSE(row.limitation.empty());
+-    EXPECT_FALSE(row.last_verified.empty());
+     ASSERT_FALSE(row.evidence_artifact.empty());
+     EXPECT_NE(std::string_view::npos,
+              row.evidence_artifact.find(
+@@ -184,6 +182,10 @@ TEST(PrometheusExtensionCompatibilityCatalogTest,
+   EXPECT_EQ("Password manager", *value.FindString("category"));
+   EXPECT_EQ("verified", *value.FindString("status"));
+   EXPECT_EQ("Manifest V3", *value.FindString("manifest"));
++  EXPECT_EQ("See generated 22-COMPATIBILITY.json",
++            *value.FindString("revision"));
++  EXPECT_EQ("See generated 22-COMPATIBILITY.json",
++            *value.FindString("last_verified"));
+ 
+   for (const auto [key, entry] : value) {
+     ASSERT_TRUE(entry.is_string()) << key;
+@@ -193,6 +195,18 @@ TEST(PrometheusExtensionCompatibilityCatalogTest,
+   }
+ }
+ 
++TEST(PrometheusExtensionCompatibilityCatalogTest,
++     CompiledRowsContainNoMutableRunMetadata) {
++  for (const auto& row : GetExtensionCompatibilityCatalog()) {
++    const std::string row_text = base::StrCat(
++        {row.category_key, row.category_label, row.fixture_name,
++         row.fixture_version, row.install_source, row.actions_exercised,
++         row.limitation, row.evidence_artifact});
++    EXPECT_EQ(std::string::npos, row_text.find("2026-")) << row.category_key;
++    EXPECT_EQ(std::string::npos, row_text.find("151.0.")) << row.category_key;
++  }
++}
++
+ TEST(PrometheusExtensionCompatibilityCatalogTest,
+     RowToValueLowercasesEveryClosedResultForTheExistingRenderer) {
+   for (const auto& row : GetExtensionCompatibilityCatalog()) {
+-- 
+2.54.0 (Apple Git-157)
+

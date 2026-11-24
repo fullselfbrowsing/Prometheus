@@ -1,0 +1,100 @@
+From d6f7ef25c491df899ca603d6f2717374de7467fe Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 10:43:10 -0500
+Subject: [PATCH 34/38] fix(22): CR-01 validate embedded guest visibility
+
+---
+ ...rometheus_extension_surface_browsertest.cc | 31 +++++++++++++++++--
+ .../prometheus_extension_surface_resolver.cc  |  6 ++--
+ 2 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc b/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc
+index 72442243c9..7e698bf8a2 100644
+--- a/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc
+@@ -6,6 +6,7 @@
+ #include <optional>
+ 
+ #include "base/test/bind.h"
++#include "base/test/run_until.h"
+ #include "base/test/scoped_feature_list.h"
+ #include "chrome/browser/extensions/chrome_test_extension_loader.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service_factory.h"
+@@ -90,8 +91,10 @@ class PrometheusExtensionSurfaceBrowserTest : public InProcessBrowserTest {
+         owner,
+         content::JsReplace(
+             "(() => {"
+-            "  const options = document.createElement('extensionoptions');"
+-            "  options.extension = $1;"
++                   "  const options = document.createElement('extensionoptions');"
++                   "  options.extension = $1;"
++                   "  options.style.cssText = "
++                   "      'display:block;width:480px;height:320px';"
+             "  return new Promise(resolve => {"
+             "    options.addEventListener('load', resolve, {once: true});"
+             "    document.body.appendChild(options);"
+@@ -132,6 +135,13 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
+   ASSERT_TRUE(manager);
+   guest_view::GuestViewBase* guest = AppendOptionsGuest(manager);
+   ASSERT_TRUE(guest);
++  ASSERT_TRUE(guest->attached());
++  EXPECT_EQ(manager, guest->owner_web_contents());
++  content::WebContents* guest_contents =
++      content::WebContents::FromRenderFrameHost(guest->GetGuestMainFrame());
++  ASSERT_TRUE(guest_contents);
++  EXPECT_FALSE(guest->size().IsEmpty());
++  EXPECT_EQ(1u, manager->GetInnerWebContents().size());
+ 
+   auto resolution = Resolve(manager);
+   ASSERT_TRUE(resolution.has_value()) << resolution.error().message;
+@@ -161,7 +171,22 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
+                        InactiveOptionsOwnerIsDenied) {
+   content::WebContents* manager = NavigateToExtensionsManager();
+   ASSERT_TRUE(manager);
+-  ASSERT_TRUE(AppendOptionsGuest(manager));
++  guest_view::GuestViewBase* guest = AppendOptionsGuest(manager);
++  ASSERT_TRUE(guest);
++
++  ASSERT_TRUE(content::ExecJs(
++      manager,
++      "document.querySelector('extensionoptions').style.display = 'none'"));
++  ASSERT_TRUE(base::test::RunUntil([&] { return guest->size().IsEmpty(); }));
++  auto hidden_element = Resolve(manager);
++  ASSERT_FALSE(hidden_element.has_value());
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget,
++            hidden_element.error().error_code);
++
++  ASSERT_TRUE(content::ExecJs(
++      manager,
++      "document.querySelector('extensionoptions').style.display = 'block'"));
++  ASSERT_TRUE(base::test::RunUntil([&] { return !guest->size().IsEmpty(); }));
+   ASSERT_TRUE(
+       NavigateToExtensionsManager(WindowOpenDisposition::NEW_FOREGROUND_TAB));
+ 
+diff --git a/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc b/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc
+index 8f2f73411c..b948fb918c 100644
+--- a/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc
++++ b/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc
+@@ -189,7 +189,7 @@ std::vector<BrowserOwnedCandidate> SelectCandidates(
+             guest->GetViewType() != extensions::ExtensionOptionsGuest::Type ||
+             !guest->attached() || guest->owner_web_contents() != contents ||
+             guest->GetGuestMainFrame() != primary ||
+-            inner->GetVisibility() != content::Visibility::VISIBLE) {
++            guest->size().IsEmpty()) {
+           continue;
+         }
+         candidates.push_back(
+@@ -307,7 +307,9 @@ PrometheusExtensionSurfaceResolver::Resolve(
+       web_contents->GetBrowserContext() == profile;
+   evidence.visible =
+       candidate.visible &&
+-      web_contents->GetVisibility() == content::Visibility::VISIBLE;
++      (candidate.observed_context ==
++           PrometheusExtensionObservedContext::kOptionsGuest ||
++       web_contents->GetVisibility() == content::Visibility::VISIBLE);
+   evidence.browser_ui_owned = candidate.ui_owned;
+   evidence.primary_frame_committed =
+       primary_frame && primary_frame->IsRenderFrameLive() &&
+-- 
+2.54.0 (Apple Git-157)
+
