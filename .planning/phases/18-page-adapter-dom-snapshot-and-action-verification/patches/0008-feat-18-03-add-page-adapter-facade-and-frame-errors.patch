@@ -1,0 +1,435 @@
+From 9442f0c7796814e6c1e7bd3c35b9d29d5c9ab46e Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:09:21 -0500
+Subject: [PATCH 08/38] feat(18-03): add page adapter facade and frame errors
+
+- map page and frame failures to typed route results
+- resolve only live active primary-page frames
+- reject sandboxed fenced cross-origin and stale targets
+- establish callback-first adapter dispatch without blocking
+---
+ chrome/browser/prometheus/BUILD.gn            |  20 ++
+ .../prometheus/prometheus_page_adapter.cc     | 207 ++++++++++++++++++
+ .../prometheus/prometheus_page_adapter.h      |  63 ++++++
+ .../prometheus_page_adapter_unittest.cc       |   1 +
+ .../prometheus/prometheus_page_error.cc       |  42 ++++
+ .../prometheus/prometheus_page_error.h        |  24 ++
+ 6 files changed, 357 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_adapter.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_adapter.h
+ create mode 100644 chrome/browser/prometheus/prometheus_page_error.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_error.h
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index febd73cc1c..520d622d9f 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -125,6 +125,25 @@ source_set("prometheus_agent_session") {
+   ]
+ }
+ 
++source_set("prometheus_page_adapter") {
++  sources = [
++    "prometheus_page_adapter.cc",
++    "prometheus_page_adapter.h",
++    "prometheus_page_error.cc",
++    "prometheus_page_error.h",
++  ]
++
++  deps = [
++    ":prometheus_agent_route",
++    ":prometheus_agent_session",
++    "//base",
++    "//components/tabs:public",
++    "//content/public/browser",
++    "//services/network/public/mojom",
++    "//url",
++  ]
++}
++
+ source_set("prometheus_agent_service") {
+   sources = [
+     "prometheus_agent_service.cc",
+@@ -178,6 +197,7 @@ test("prometheus_unittests") {
+     ":prometheus_agent_tab_data",
+     ":prometheus_ask_fsb_handoff",
+     ":prometheus_chrome_mode",
++    ":prometheus_page_adapter",
+     ":prometheus_tab_state",
+     "//base",
+     "//chrome/browser/resources/prometheus:prometheus_resources",
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.cc b/chrome/browser/prometheus/prometheus_page_adapter.cc
+new file mode 100644
+index 0000000000..92054bd0a7
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_adapter.cc
+@@ -0,0 +1,207 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_adapter.h"
++
++#include <utility>
++
++#include "base/strings/string_util.h"
++#include "chrome/browser/prometheus/prometheus_agent_session.h"
++#include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "services/network/public/mojom/web_sandbox_flags.mojom.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace prometheus {
++
++namespace {
++
++AgentRouteResult UnsupportedPageRoute(AgentRouteName route_name) {
++  return AgentRouteResult::Failure(
++      AgentErrorCode::kUnsupportedRoute,
++      std::string(AgentRouteNameToString(route_name)) +
++          " is not implemented by the page adapter yet",
++      "Use read_page now or retry after the owning Phase 18 adapter lands");
++}
++
++}  // namespace
++
++PrometheusPageAdapter::PrometheusPageAdapter() = default;
++PrometheusPageAdapter::~PrometheusPageAdapter() = default;
++
++void PrometheusPageAdapter::Execute(const AgentRouteRequest& request,
++                                    BrowserWindowInterface* browser,
++                                    tabs::TabInterface* tab,
++                                    const AgentSession& session,
++                                    CompletionCallback callback) {
++  if (!browser || !session.active || session.id.empty()) {
++    std::move(callback).Run(PermissionBlocked(
++        "Page access requires a validated browser-issued session",
++        "Create or reconnect a browser-issued session and retry"));
++    return;
++  }
++
++  switch (request.route_name) {
++    case AgentRouteName::kReadPage:
++    case AgentRouteName::kGetDomSnapshot:
++    case AgentRouteName::kGetPageSnapshot:
++    case AgentRouteName::kExecuteJs:
++    case AgentRouteName::kClick:
++    case AgentRouteName::kTypeText:
++    case AgentRouteName::kPressKey:
++    case AgentRouteName::kScroll:
++    case AgentRouteName::kHover:
++    case AgentRouteName::kSelectOption:
++    case AgentRouteName::kClear:
++    case AgentRouteName::kDrag:
++    case AgentRouteName::kDropFile:
++      std::move(callback).Run(UnsupportedPageRoute(request.route_name));
++      return;
++
++    case AgentRouteName::kListTabs:
++    case AgentRouteName::kListWindows:
++    case AgentRouteName::kOpenTab:
++    case AgentRouteName::kActivateTab:
++    case AgentRouteName::kCloseTab:
++    case AgentRouteName::kNavigate:
++    case AgentRouteName::kReload:
++    case AgentRouteName::kGoBack:
++    case AgentRouteName::kGoForward:
++    case AgentRouteName::kDuplicateTab:
++    case AgentRouteName::kMoveTabToNewWindow:
++    case AgentRouteName::kOpenPrometheusNewTab:
++    case AgentRouteName::kOpenPrometheusSidePanel:
++    case AgentRouteName::kOpenPrometheusControlPanel:
++    case AgentRouteName::kUnsupportedPageAction:
++      std::move(callback).Run(UnsupportedPageRoute(request.route_name));
++      return;
++  }
++}
++
++AgentRouteResult PrometheusPageAdapter::ResolveWebContents(
++    tabs::TabInterface* tab,
++    content::WebContents** web_contents) {
++  if (!tab) {
++    return InvalidPageInput("Missing page target tab",
++                            "Choose an active or owned tab and retry");
++  }
++  content::WebContents* resolved = tab->GetContents();
++  if (!resolved || resolved->IsBeingDestroyed()) {
++    return StaleFrame("Target page is no longer available",
++                      "Re-resolve the target tab and retry");
++  }
++  if (resolved->IsCrashed()) {
++    return StaleFrame("Target page renderer has crashed",
++                      "Reload the target tab before retrying the page route");
++  }
++  *web_contents = resolved;
++  return AgentRouteResult::Success({});
++}
++
++AgentRouteResult PrometheusPageAdapter::ResolveFrame(
++    content::WebContents* web_contents,
++    const AgentFrameTarget& frame_target,
++    content::RenderFrameHost** frame) {
++  if (!web_contents) {
++    return StaleFrame("Target page is no longer available",
++                      "Re-resolve the target tab and retry");
++  }
++
++  const bool has_process_id = frame_target.render_process_id.has_value();
++  const bool has_routing_id =
++      frame_target.render_frame_routing_id.has_value();
++  if (has_process_id != has_routing_id) {
++    return InvalidPageInput(
++        "Explicit frame targets require both process and routing identifiers",
++        "Request a fresh frame target and provide both identifiers");
++  }
++  if (frame_target.document_token.has_value()) {
++    return StaleFrame(
++        "The explicit document token does not resolve in the current page",
++        "Request a fresh page snapshot and retry with its live frame target");
++  }
++
++  const bool explicit_frame = has_process_id && has_routing_id;
++  content::RenderFrameHost* resolved =
++      explicit_frame
++          ? content::RenderFrameHost::FromID(
++                frame_target.render_process_id.value(),
++                frame_target.render_frame_routing_id.value())
++          : web_contents->GetPrimaryMainFrame();
++  if (!resolved) {
++    return StaleFrame("Target frame no longer exists",
++                      "Request a fresh frame target and retry");
++  }
++  if (content::WebContents::FromRenderFrameHost(resolved) != web_contents) {
++    return FrameRestricted(
++        "Target frame does not belong to the authorized page",
++        "Choose a frame in the owned target tab and retry");
++  }
++  if (web_contents->IsPrerenderedFrame(resolved->GetFrameTreeNodeId())) {
++    return FrameRestricted(
++        "Prerendered frames cannot be read by the page adapter",
++        "Wait for the page to activate and resolve the frame again");
++  }
++  if (!resolved->IsActive() || !resolved->IsRenderFrameLive()) {
++    return StaleFrame(
++        "Target frame is not active and live",
++        "Reload the page or request a fresh frame target before retrying");
++  }
++  if (resolved->IsFencedFrameRoot() ||
++      resolved->IsNestedWithinFencedFrame()) {
++    return FrameRestricted(
++        "Fenced frame content is restricted",
++        "Use the primary page frame or another unrestricted frame");
++  }
++  if (resolved->IsSandboxed(network::mojom::WebSandboxFlags::kAll)) {
++    return FrameRestricted(
++        "Sandboxed frame content is restricted",
++        "Use an unrestricted frame that permits page inspection");
++  }
++
++  content::RenderFrameHost* primary_frame =
++      web_contents->GetPrimaryMainFrame();
++  if (!primary_frame || resolved->GetMainFrame() != primary_frame) {
++    return FrameRestricted(
++        "Target frame is outside the primary page",
++        "Resolve a frame from the currently visible primary page");
++  }
++  if (explicit_frame &&
++      !primary_frame->GetLastCommittedOrigin().IsSameOriginWith(
++          resolved->GetLastCommittedOrigin())) {
++    return FrameRestricted(
++        "Cross-origin frame content is restricted",
++        "Choose the primary frame or a same-origin child frame");
++  }
++
++  *frame = resolved;
++  return AgentRouteResult::Success({});
++}
++
++bool PrometheusPageAdapter::IsNormalPageUrl(const GURL& url) const {
++  return url.is_valid() && url.SchemeIsHTTPOrHTTPS();
++}
++
++// static
++std::string PrometheusPageAdapter::BoundString(std::string input,
++                                               size_t max_chars,
++                                               bool* truncated,
++                                               size_t* omitted_count) {
++  if (input.size() <= max_chars) {
++    *truncated = false;
++    *omitted_count = 0;
++    return input;
++  }
++
++  const size_t original_size = input.size();
++  input = std::string(base::TruncateUTF8ToByteSize(input, max_chars));
++  *truncated = true;
++  *omitted_count = original_size - input.size();
++  return input;
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.h b/chrome/browser/prometheus/prometheus_page_adapter.h
+new file mode 100644
+index 0000000000..b2b177fcb4
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_adapter.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ADAPTER_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ADAPTER_H_
++
++#include <cstddef>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "chrome/browser/prometheus/prometheus_agent_route.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace content {
++class RenderFrameHost;
++class WebContents;
++}  // namespace content
++
++namespace tabs {
++class TabInterface;
++}  // namespace tabs
++
++namespace prometheus {
++
++struct AgentSession;
++class PrometheusPageAdapterTestPeer;
++
++class PrometheusPageAdapter {
++ public:
++  using CompletionCallback = base::OnceCallback<void(AgentRouteResult)>;
++
++  PrometheusPageAdapter();
++  PrometheusPageAdapter(const PrometheusPageAdapter&) = delete;
++  PrometheusPageAdapter& operator=(const PrometheusPageAdapter&) = delete;
++  ~PrometheusPageAdapter();
++
++  void Execute(const AgentRouteRequest& request,
++               BrowserWindowInterface* browser,
++               tabs::TabInterface* tab,
++               const AgentSession& session,
++               CompletionCallback callback);
++
++ private:
++  friend class PrometheusPageAdapterTestPeer;
++
++  AgentRouteResult ResolveWebContents(tabs::TabInterface* tab,
++                                      content::WebContents** web_contents);
++  AgentRouteResult ResolveFrame(content::WebContents* web_contents,
++                                const AgentFrameTarget& frame_target,
++                                content::RenderFrameHost** frame);
++  bool IsNormalPageUrl(const GURL& url) const;
++  static std::string BoundString(std::string input,
++                                 size_t max_chars,
++                                 bool* truncated,
++                                 size_t* omitted_count);
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ADAPTER_H_
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc b/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+index 27a8a772f4..53b968c5f2 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/prometheus/prometheus_page_adapter.h"
+ 
+ #include <string>
++#include <utility>
+ 
+ #include "chrome/browser/prometheus/prometheus_agent_audit.h"
+ #include "chrome/browser/prometheus/prometheus_page_error.h"
+diff --git a/chrome/browser/prometheus/prometheus_page_error.cc b/chrome/browser/prometheus/prometheus_page_error.cc
+new file mode 100644
+index 0000000000..146167ff87
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_error.cc
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_error.h"
++
++#include <utility>
++
++namespace prometheus {
++
++AgentRouteResult InvalidPageInput(std::string message, std::string recovery) {
++  return AgentRouteResult::Failure(AgentErrorCode::kInvalidPageInput,
++                                   std::move(message), std::move(recovery));
++}
++
++AgentRouteResult StaleFrame(std::string message, std::string recovery) {
++  return AgentRouteResult::Failure(AgentErrorCode::kStaleTarget,
++                                   std::move(message), std::move(recovery));
++}
++
++AgentRouteResult FrameRestricted(std::string message, std::string recovery) {
++  return AgentRouteResult::Failure(AgentErrorCode::kFrameRestricted,
++                                   std::move(message), std::move(recovery));
++}
++
++AgentRouteResult PermissionBlocked(std::string message, std::string recovery) {
++  return AgentRouteResult::Failure(AgentErrorCode::kPermissionBlocked,
++                                   std::move(message), std::move(recovery));
++}
++
++AgentRouteResult VerificationFailed(std::string message,
++                                    std::string recovery) {
++  return AgentRouteResult::Failure(AgentErrorCode::kVerificationFailed,
++                                   std::move(message), std::move(recovery));
++}
++
++AgentRouteResult RepeatedAction(std::string message, std::string recovery) {
++  return AgentRouteResult::Failure(AgentErrorCode::kRepeatedAction,
++                                   std::move(message), std::move(recovery));
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_error.h b/chrome/browser/prometheus/prometheus_page_error.h
+new file mode 100644
+index 0000000000..7a14d35408
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_error.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ERROR_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ERROR_H_
++
++#include <string>
++
++#include "chrome/browser/prometheus/prometheus_agent_route.h"
++
++namespace prometheus {
++
++AgentRouteResult InvalidPageInput(std::string message, std::string recovery);
++AgentRouteResult StaleFrame(std::string message, std::string recovery);
++AgentRouteResult FrameRestricted(std::string message, std::string recovery);
++AgentRouteResult PermissionBlocked(std::string message, std::string recovery);
++AgentRouteResult VerificationFailed(std::string message,
++                                    std::string recovery);
++AgentRouteResult RepeatedAction(std::string message, std::string recovery);
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ERROR_H_
+-- 
+2.54.0 (Apple Git-157)
+

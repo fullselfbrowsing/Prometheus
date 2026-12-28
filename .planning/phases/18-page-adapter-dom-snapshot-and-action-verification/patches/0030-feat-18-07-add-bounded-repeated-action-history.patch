@@ -1,0 +1,259 @@
+From fb79a2452ad0b1abb6cd9ad32bdb2f1622d8ec5c Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:35:32 -0500
+Subject: [PATCH 30/38] feat(18-07): add bounded repeated-action history
+
+- detect third-or-later fingerprints within the latest ten actions
+- isolate histories by browser-issued session and tab identity
+- cap per-target entries, fingerprint bytes, and tracked target keys
+---
+ chrome/browser/prometheus/BUILD.gn            |  10 ++
+ .../prometheus_page_action_history.cc         | 134 ++++++++++++++++++
+ .../prometheus_page_action_history.h          |  66 +++++++++
+ 3 files changed, 210 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_action_history.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_action_history.h
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 69325d0744..f0a08ba836 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -153,6 +153,15 @@ source_set("prometheus_page_adapter") {
+   ]
+ }
+ 
++source_set("prometheus_page_action_history") {
++  sources = [
++    "prometheus_page_action_history.cc",
++    "prometheus_page_action_history.h",
++  ]
++
++  deps = [ "//base" ]
++}
++
+ source_set("prometheus_page_waiter") {
+   sources = [
+     "prometheus_page_waiter.cc",
+@@ -225,6 +234,7 @@ test("prometheus_unittests") {
+     ":prometheus_ask_fsb_handoff",
+     ":prometheus_chrome_mode",
+     ":prometheus_page_adapter",
++    ":prometheus_page_action_history",
+     ":prometheus_page_waiter",
+     ":prometheus_tab_state",
+     "//base",
+diff --git a/chrome/browser/prometheus/prometheus_page_action_history.cc b/chrome/browser/prometheus/prometheus_page_action_history.cc
+new file mode 100644
+index 0000000000..47e5b78c45
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_action_history.cc
+@@ -0,0 +1,134 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_action_history.h"
++
++#include <algorithm>
++#include <array>
++#include <string>
++
++#include "base/check.h"
++#include "base/strings/string_util.h"
++
++namespace prometheus {
++
++namespace {
++
++constexpr size_t kDetectionWindow = 10;
++constexpr size_t kMaxEntriesPerTarget = 50;
++constexpr size_t kMaxTrackedTargets = 256;
++constexpr size_t kMaxFingerprintBytes = 512;
++constexpr size_t kMaxSessionIdBytes = 128;
++constexpr size_t kRepeatedActionThreshold = 3;
++
++constexpr auto kAllowedActionKinds = std::to_array<std::string_view>(
++    {"execute_js", "click", "type_text", "press_key", "scroll", "hover",
++     "select_option", "clear", "drag"});
++
++constexpr auto kDisallowedRefMarkers = std::to_array<std::string_view>(
++    {"javascript=", "script=", "selector=", "text=", "key=", "option_value=",
++     "file_path=", "local_path=", "drop_file="});
++
++}  // namespace
++
++PrometheusPageActionHistory::PrometheusPageActionHistory() = default;
++PrometheusPageActionHistory::~PrometheusPageActionHistory() = default;
++
++bool PrometheusPageActionHistory::RecordAndCheck(
++    const PrometheusActionFingerprint& entry) {
++  DCHECK(!entry.session_id.empty());
++  DCHECK_LE(entry.session_id.size(), kMaxSessionIdBytes);
++  DCHECK(IsAuditSafeFingerprint(entry.fingerprint));
++  DCHECK_LE(entry.fingerprint.size(), kMaxFingerprintBytes);
++
++  TargetKey key(entry.session_id, entry.tab_handle_value);
++  auto bucket_it = histories_.find(key);
++  if (bucket_it == histories_.end()) {
++    if (histories_.size() >= kMaxTrackedTargets) {
++      EvictLeastRecentlyUsedKey();
++    }
++    bucket_it = histories_.try_emplace(std::move(key)).first;
++  }
++
++  HistoryBucket& bucket = bucket_it->second;
++  bucket.last_used = ++use_sequence_;
++
++  // The trusted caller contract keeps fingerprints within this bound. The
++  // substring is an additional release-build memory bound if that contract is
++  // accidentally violated; the DCHECK above identifies the caller bug.
++  bucket.entries.emplace_back(
++      entry.fingerprint.substr(0, kMaxFingerprintBytes));
++  while (bucket.entries.size() > kMaxEntriesPerTarget) {
++    bucket.entries.pop_front();
++  }
++
++  size_t matching_count = 0;
++  size_t inspected_count = 0;
++  for (auto it = bucket.entries.rbegin();
++       it != bucket.entries.rend() && inspected_count < kDetectionWindow;
++       ++it, ++inspected_count) {
++    if (*it == bucket.entries.back()) {
++      ++matching_count;
++    }
++  }
++
++  // Plan 18-08 owns route-result construction and maps true to
++  // AgentErrorCode::kRepeatedAction. This component intentionally remains a
++  // bool-returning storage helper with no route-layer dependency.
++  return matching_count >= kRepeatedActionThreshold;
++}
++
++void PrometheusPageActionHistory::Clear() {
++  histories_.clear();
++  use_sequence_ = 0;
++}
++
++size_t PrometheusPageActionHistory::GetEntryCountForTesting(
++    std::string_view session_id,
++    int32_t tab_handle_value) const {
++  auto it =
++      histories_.find(TargetKey(std::string(session_id), tab_handle_value));
++  return it == histories_.end() ? 0u : it->second.entries.size();
++}
++
++size_t PrometheusPageActionHistory::GetKeyCountForTesting() const {
++  return histories_.size();
++}
++
++bool PrometheusPageActionHistory::IsAuditSafeFingerprint(
++    std::string_view fingerprint) {
++  const size_t separator = fingerprint.find(':');
++  if (separator == std::string_view::npos || separator == 0 ||
++      separator + 1 == fingerprint.size()) {
++    return false;
++  }
++
++  const std::string_view action_kind = fingerprint.substr(0, separator);
++  if (std::ranges::find(kAllowedActionKinds, action_kind) ==
++      kAllowedActionKinds.end()) {
++    return false;
++  }
++
++  const std::string_view target_ref = fingerprint.substr(separator + 1);
++  for (unsigned char character : target_ref) {
++    if (character <= 0x20 || character == 0x7f) {
++      return false;
++    }
++  }
++
++  const std::string lowercase_ref = base::ToLowerASCII(target_ref);
++  return std::ranges::none_of(
++      kDisallowedRefMarkers, [&lowercase_ref](std::string_view marker) {
++        return lowercase_ref.find(marker) != std::string::npos;
++      });
++}
++
++void PrometheusPageActionHistory::EvictLeastRecentlyUsedKey() {
++  DCHECK(!histories_.empty());
++  const auto oldest = std::ranges::min_element(
++      histories_, {}, [](const auto& item) { return item.second.last_used; });
++  histories_.erase(oldest);
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_action_history.h b/chrome/browser/prometheus/prometheus_page_action_history.h
+new file mode 100644
+index 0000000000..f36c9236ec
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_action_history.h
+@@ -0,0 +1,66 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ACTION_HISTORY_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ACTION_HISTORY_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <map>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/containers/circular_deque.h"
++
++namespace prometheus {
++
++struct PrometheusActionFingerprint {
++  std::string session_id;
++  int32_t tab_handle_value = 0;
++  std::string fingerprint;
++};
++
++// Tracks a bounded, content-free history of recent page actions. Callers must
++// construct fingerprints only from the stable action kind and a resolved
++// element ref; request text, keys, option values, JavaScript, selectors, and
++// file data must never be included.
++class PrometheusPageActionHistory {
++ public:
++  PrometheusPageActionHistory();
++
++  PrometheusPageActionHistory(const PrometheusPageActionHistory&) = delete;
++  PrometheusPageActionHistory& operator=(const PrometheusPageActionHistory&) =
++      delete;
++
++  ~PrometheusPageActionHistory();
++
++  // Returns true for the third or later identical fingerprint among the most
++  // recent ten entries for this exact session and tab.
++  bool RecordAndCheck(const PrometheusActionFingerprint& entry);
++  void Clear();
++
++  size_t GetEntryCountForTesting(std::string_view session_id,
++                                 int32_t tab_handle_value) const;
++  size_t GetKeyCountForTesting() const;
++
++ private:
++  using TargetKey = std::pair<std::string, int32_t>;
++
++  struct HistoryBucket {
++    base::circular_deque<std::string> entries;
++    uint64_t last_used = 0;
++  };
++
++  static bool IsAuditSafeFingerprint(std::string_view fingerprint);
++  void EvictLeastRecentlyUsedKey();
++
++  std::map<TargetKey, HistoryBucket> histories_;
++  uint64_t use_sequence_ = 0;
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ACTION_HISTORY_H_
+-- 
+2.54.0 (Apple Git-157)
+

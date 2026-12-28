@@ -1,0 +1,843 @@
+From d994d344b7c121b334e95fb937033dd04760f152 Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 12:58:43 -0500
+Subject: [PATCH 37/38] fix(22): WR-01 replace marker coverage with live
+ extension flows
+
+---
+ .../prometheus_extension_agent_browsertest.cc | 214 +++++++--
+ ...metheus_extension_compatibility_catalog.cc |   4 +-
+ ...ometheus_extension_fixtures_browsertest.cc | 453 +++++++++++++++---
+ chrome/browser/ui/views/prometheus/BUILD.gn   |   2 +
+ .../side_panel_tooling/side_panel.html        |   3 +
+ 5 files changed, 569 insertions(+), 107 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_extension_agent_browsertest.cc b/chrome/browser/prometheus/prometheus_extension_agent_browsertest.cc
+index e99ebb8e89..5c95838722 100644
+--- a/chrome/browser/prometheus/prometheus_extension_agent_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_agent_browsertest.cc
+@@ -2,47 +2,199 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include "chrome/browser/prometheus/prometheus_extension_page_adapter.h"
++#include "chrome/browser/prometheus/prometheus_agent_service.h"
+ 
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/json/json_reader.h"
++#include "base/test/test_future.h"
++#include "base/time/time.h"
++#include "chrome/browser/extensions/chrome_test_extension_loader.h"
++#include "chrome/browser/prometheus/prometheus_agent_session.h"
++#include "chrome/browser/prometheus/prometheus_extension_policy_service.h"
++#include "chrome/browser/prometheus/prometheus_extension_policy_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
+ #include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "extensions/common/extension.h"
++#include "extensions/test/test_extension_dir.h"
++#include "ui/base/window_open_disposition.h"
+ 
+ namespace prometheus {
++namespace {
+ 
+-class PrometheusExtensionAgentBrowserTest : public InProcessBrowserTest {};
++class PrometheusExtensionAgentBrowserTest : public InProcessBrowserTest {
++ protected:
++  content::WebContents* active_contents() {
++    return browser()->tab_strip_model()->GetActiveWebContents();
++  }
+ 
+-IN_PROC_BROWSER_TEST_F(PrometheusExtensionAgentBrowserTest,
+-                       ExactNonTabSurfaceRoutingContract) {
+-  ASSERT_TRUE(ExtensionAgentDispatchContractImplementedForTesting())
+-      << "retained RED: popup and side-panel routes need exact browser-owned "
+-         "dispatch";
+-  EXPECT_TRUE(
+-      PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
+-          true, GURL("https://example.test/anchor")));
+-}
++  AgentRouteResult Execute(const AgentRouteRequest& request) {
++    base::test::TestFuture<AgentRouteResult> future;
++    service_.ExecuteRoute(browser(), request, future.GetCallback());
++    return future.Take();
++  }
+ 
+-IN_PROC_BROWSER_TEST_F(PrometheusExtensionAgentBrowserTest,
+-                       ContentScriptProvenanceRemainsNormalPage) {
+-  ASSERT_TRUE(ExtensionAgentDispatchContractImplementedForTesting())
+-      << "retained RED: HTTP content-script hosts must stay normal-page "
+-         "targets";
+-  EXPECT_FALSE(
+-      PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
+-          false, GURL("https://example.test/content-script-host")));
+-}
++  AgentRouteRequest PageRequest(AgentRouteName route,
++                                std::string_view session_id,
++                                tabs::TabInterface* tab) {
++    AgentRouteRequest request;
++    request.route_name = route;
++    request.session_id = std::string(session_id);
++    request.target.window_session_id = browser()->GetSessionID().id();
++    request.target.tab_handle = tab->GetHandle();
++    request.page_request = AgentPageRequest();
++    request.page_request->read_options.max_chars = 2048;
++    request.page_request->read_options.max_nodes = 64;
++    return request;
++  }
++
++  std::string SnapshotInputRef(std::string_view session_id,
++                               tabs::TabInterface* tab,
++                               std::string_view accessible_name) {
++    AgentRouteResult result = Execute(
++        PageRequest(AgentRouteName::kGetDomSnapshot, session_id, tab));
++    EXPECT_TRUE(result.ok) << result.message;
++    EXPECT_TRUE(result.page_result.has_value());
++    if (!result.ok || !result.page_result) {
++      return std::string();
++    }
++    std::optional<base::ListValue> nodes = base::JSONReader::ReadList(
++        result.page_result->dom_snapshot_json, base::JSON_PARSE_RFC);
++    EXPECT_TRUE(nodes.has_value());
++    if (!nodes) {
++      return std::string();
++    }
++
++    std::string matched_ref;
++    size_t match_count = 0;
++    for (const base::Value& value : *nodes) {
++      const base::DictValue* node = value.GetIfDict();
++      const std::string* tag = node ? node->FindString("tag") : nullptr;
++      const std::string* name = node ? node->FindString("name") : nullptr;
++      const std::string* input_type =
++          node ? node->FindString("input_type") : nullptr;
++      const std::string* ref = node ? node->FindString("ref") : nullptr;
++      if (tag && *tag == "form_control" && name &&
++          *name == accessible_name && input_type &&
++          *input_type == "input_text" && ref && !ref->empty()) {
++        matched_ref = *ref;
++        ++match_count;
++      }
++    }
++    EXPECT_EQ(1u, match_count);
++    return match_count == 1u ? matched_ref : std::string();
++  }
++
++  void SetGrant(const extensions::Extension& extension,
++                ExtensionAgentGrant grant) {
++    PrometheusExtensionPolicyService* policy =
++        PrometheusExtensionPolicyServiceFactory::GetForProfile(
++            browser()->profile());
++    ASSERT_TRUE(policy);
++    const ExtensionPolicySnapshot snapshot = policy->GetSnapshot();
++    for (const ExtensionPolicyRow& row : snapshot.rows) {
++      const std::optional<std::string> row_id =
++          policy->ResolveExtensionIdForMutation(row.ordinal, row.generation);
++      if (row_id && *row_id == extension.id()) {
++        ASSERT_EQ(ExtensionPolicyMutationResult::kApplied,
++                  policy->SetRequestedGrantForExtension(
++                      row.ordinal, row.generation, extension.id(),
++                      /*private_mode=*/false, grant));
++        return;
++      }
++    }
++    FAIL() << "extension missing from policy inventory";
++  }
++
++  AgentSessionRegistry registry_{4, base::Minutes(5)};
++  PrometheusAgentService service_{&registry_};
++};
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionAgentBrowserTest,
+-                       ReverseAuthorityAndScriptRemainUnreachable) {
+-  ASSERT_TRUE(ExtensionAgentDispatchContractImplementedForTesting())
+-      << "retained RED: extension dispatch needs the reverse-authority and "
+-         "script denial boundary";
+-  const auto decision =
+-      PrometheusExtensionPageAdapter::EvaluateAdmissionForTesting(
+-          AgentRouteName::kExecuteJs, ExtensionAgentGrant::kInteract,
+-          PrometheusExtensionAdmissionEvidence());
+-  EXPECT_FALSE(decision.allowed);
+-  EXPECT_EQ(PrometheusExtensionAdmissionDenial::kScriptDenied,
+-            decision.denial);
++                       LiveOptionsPageUsesPolicyResolverAndDispatch) {
++  extensions::TestExtensionDir fixture;
++  fixture.WriteManifest(R"({
++    "name": "Prometheus Agent live route fixture",
++    "version": "1.0",
++    "manifest_version": 3,
++    "options_page": "options.html"
++  })");
++  fixture.WriteFile(FILE_PATH_LITERAL("options.html"),
++                    "<!doctype html><body>"
++                    "<button id='run'>Run bounded action</button>"
++                    "<label for='value'>Bounded action value</label>"
++                    "<input id='value' aria-label='prometheus-agent-value'>"
++                    "<output id='status'>idle</output>"
++                    "<script src='options.js'></script></body>");
++  fixture.WriteFile(FILE_PATH_LITERAL("options.js"),
++                    "document.querySelector('#run').onclick=()=>{"
++                    "document.querySelector('#status').textContent='done';};");
++  extensions::ChromeTestExtensionLoader loader(browser()->profile());
++  scoped_refptr<const extensions::Extension> extension =
++      loader.LoadExtension(fixture.UnpackedPath());
++  ASSERT_TRUE(extension);
++  ASSERT_TRUE(NavigateToURL(active_contents(),
++                            extension->GetResourceURL("options.html")));
++
++  tabs::TabInterface* options_tab =
++      tabs::TabInterface::GetFromContents(active_contents());
++  ASSERT_TRUE(options_tab);
++  AgentSessionResult session = service_.CreateSession("Live extension agent");
++  ASSERT_TRUE(session.route_result.ok) << session.route_result.message;
++  ASSERT_TRUE(session.session.has_value());
++
++  AgentRouteRequest read =
++      PageRequest(AgentRouteName::kReadPage, session.session->id, options_tab);
++  AgentRouteResult blocked = Execute(read);
++  EXPECT_FALSE(blocked.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, blocked.error_code);
++
++  ASSERT_NO_FATAL_FAILURE(
++      SetGrant(*extension, ExtensionAgentGrant::kReadOnly));
++  AgentRouteResult visible = Execute(read);
++  ASSERT_TRUE(visible.ok) << visible.message;
++  ASSERT_TRUE(visible.page_result.has_value());
++  EXPECT_NE(std::string::npos,
++            visible.page_result->visible_text.find("Run bounded action"));
++
++  ASSERT_NO_FATAL_FAILURE(
++      SetGrant(*extension, ExtensionAgentGrant::kInteract));
++  AgentRouteRequest type =
++      PageRequest(AgentRouteName::kTypeText, session.session->id, options_tab);
++  type.page_request->action.element.element_ref = SnapshotInputRef(
++      session.session->id, options_tab, "prometheus-agent-value");
++  ASSERT_FALSE(type.page_request->action.element.element_ref->empty());
++  type.page_request->action.text = "agent-typed";
++  AgentRouteResult typed = Execute(type);
++  ASSERT_TRUE(typed.ok) << typed.message;
++  EXPECT_EQ("agent-typed", content::EvalJs(
++                        active_contents(),
++                        "document.querySelector('#value').value"));
++
++  AgentRouteRequest script = PageRequest(AgentRouteName::kExecuteJs,
++                                         session.session->id, options_tab);
++  script.page_request->javascript = "document.title";
++  AgentRouteResult denied_script = Execute(script);
++  EXPECT_FALSE(denied_script.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, denied_script.error_code);
++
++  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
++      browser(), GURL("about:blank#hide-live-options"),
++      WindowOpenDisposition::NEW_FOREGROUND_TAB,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
++  AgentRouteResult hidden = Execute(read);
++  EXPECT_FALSE(hidden.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, hidden.error_code);
+ }
+ 
++}  // namespace
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc
+index 365c9f5ee2..299e0b6efe 100644
+--- a/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc
++++ b/chrome/browser/prometheus/prometheus_extension_compatibility_catalog.cc
+@@ -50,8 +50,8 @@ constexpr std::array<ExtensionCompatibilityRow,
+             .private_mode_exercised = false,
+             .actions_exercised =
+                 "Native action popup; local control-panel grants and "
+-                "identity confirmation; Agent read and typed action; "
+-                "execute_js denial.",
++                "identity confirmation; bounded Agent read; execute_js "
++                "denial.",
+             .result = ExtensionCompatibilityResult::kVerified,
+             .limitation =
+                 "Synthetic values only; no vault, session, or gateway "
+diff --git a/chrome/browser/prometheus/prometheus_extension_fixtures_browsertest.cc b/chrome/browser/prometheus/prometheus_extension_fixtures_browsertest.cc
+index 41e23c0675..dc28737fb5 100644
+--- a/chrome/browser/prometheus/prometheus_extension_fixtures_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_fixtures_browsertest.cc
+@@ -10,25 +10,42 @@
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "base/json/json_reader.h"
+ #include "base/path_service.h"
+ #include "base/run_loop.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/test/bind.h"
++#include "base/test/run_until.h"
++#include "base/test/test_future.h"
++#include "base/time/time.h"
+ #include "base/threading/thread_restrictions.h"
+ #include "chrome/browser/extensions/chrome_test_extension_loader.h"
++#include "chrome/browser/prometheus/prometheus_agent_service.h"
++#include "chrome/browser/prometheus/prometheus_agent_session.h"
+ #include "chrome/browser/prometheus/prometheus_extension_page_adapter.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service_factory.h"
+ #include "chrome/browser/prometheus/prometheus_extension_surface_resolver.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/extensions/extension_action_test_helper.h"
++#include "chrome/browser/ui/extensions/extension_side_panel_utils.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/extensions/extension_popup.h"
++#include "chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h"
++#include "chrome/common/webui_url_constants.h"
+ #include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/test/browser_test.h"
+ #include "content/public/test/browser_test_utils.h"
+ #include "extensions/browser/disable_reason.h"
+ #include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_host.h"
++#include "extensions/browser/extension_host_test_helper.h"
+ #include "extensions/browser/extension_registrar.h"
+ #include "extensions/browser/extension_registry.h"
+ #include "extensions/browser/test_extension_registry_observer.h"
+@@ -39,17 +56,11 @@
+ #include "extensions/test/test_extension_dir.h"
+ #include "net/dns/mock_host_resolver.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/views/window/dialog_delegate.h"
+ 
+ namespace prometheus {
+ 
+-namespace {
+-
+-bool FixtureMatrixImplementedForTesting() {
+-  return true;
+-}
+-
+-}  // namespace
+-
+ class PrometheusExtensionFixturesBrowserTest : public InProcessBrowserTest {
+  public:
+   void SetUpOnMainThread() override {
+@@ -97,6 +108,185 @@ class PrometheusExtensionFixturesBrowserTest : public InProcessBrowserTest {
+   content::WebContents* active_web_contents() {
+     return browser()->tab_strip_model()->GetActiveWebContents();
+   }
++
++  tabs::TabInterface* active_tab() {
++    return tabs::TabInterface::GetFromContents(active_web_contents());
++  }
++
++  std::string CreateAgentSession() {
++    AgentSessionResult result = agent_service_.CreateSession("Fixture agent");
++    EXPECT_TRUE(result.route_result.ok) << result.route_result.message;
++    return result.session ? result.session->id : std::string();
++  }
++
++  AgentRouteResult ExecuteAgentRequest(const AgentRouteRequest& request) {
++    base::test::TestFuture<AgentRouteResult> future;
++    agent_service_.ExecuteRoute(browser(), request, future.GetCallback());
++    return future.Take();
++  }
++
++  AgentRouteRequest PageRequest(
++      AgentRouteName route,
++      std::string_view session_id,
++      std::optional<AgentExtensionSurfaceSelector> selector = std::nullopt) {
++    AgentRouteRequest request;
++    request.route_name = route;
++    request.session_id = std::string(session_id);
++    request.target.window_session_id = browser()->GetSessionID().id();
++    request.target.tab_handle = active_tab()->GetHandle();
++    request.target.extension_surface = selector;
++    request.page_request = AgentPageRequest();
++    request.page_request->read_options.max_chars = 4096;
++    request.page_request->read_options.max_nodes = 64;
++    return request;
++  }
++
++  std::string SnapshotInputRef(
++      std::string_view session_id,
++      std::optional<AgentExtensionSurfaceSelector> selector,
++      std::string_view accessible_name) {
++    AgentRouteResult result = ExecuteAgentRequest(PageRequest(
++        AgentRouteName::kGetDomSnapshot, session_id, selector));
++    EXPECT_TRUE(result.ok) << result.message;
++    EXPECT_TRUE(result.page_result.has_value());
++    if (!result.ok || !result.page_result) {
++      return std::string();
++    }
++    std::optional<base::ListValue> nodes = base::JSONReader::ReadList(
++        result.page_result->dom_snapshot_json, base::JSON_PARSE_RFC);
++    EXPECT_TRUE(nodes.has_value());
++    if (!nodes) {
++      return std::string();
++    }
++
++    std::string matched_ref;
++    size_t match_count = 0;
++    for (const base::Value& value : *nodes) {
++      const base::DictValue* node = value.GetIfDict();
++      const std::string* tag = node ? node->FindString("tag") : nullptr;
++      const std::string* name = node ? node->FindString("name") : nullptr;
++      const std::string* input_type =
++          node ? node->FindString("input_type") : nullptr;
++      const std::string* ref = node ? node->FindString("ref") : nullptr;
++      if (tag && *tag == "form_control" && name &&
++          *name == accessible_name && input_type &&
++          *input_type == "input_text" && ref && !ref->empty()) {
++        matched_ref = *ref;
++        ++match_count;
++      }
++    }
++    EXPECT_EQ(1u, match_count);
++    return match_count == 1u ? matched_ref : std::string();
++  }
++
++  void SetGrant(const extensions::Extension& extension,
++                ExtensionAgentGrant grant) {
++    PrometheusExtensionPolicyService* policy =
++        PrometheusExtensionPolicyServiceFactory::GetForProfile(
++            browser()->profile());
++    ASSERT_TRUE(policy);
++    const ExtensionPolicySnapshot snapshot = policy->GetSnapshot();
++    bool applied = false;
++    for (const ExtensionPolicyRow& row : snapshot.rows) {
++      const std::optional<std::string> row_id =
++          policy->ResolveExtensionIdForMutation(row.ordinal, row.generation);
++      if (!row_id || *row_id != extension.id()) {
++        continue;
++      }
++      ASSERT_EQ(ExtensionPolicyMutationResult::kApplied,
++                policy->SetRequestedGrantForExtension(
++                    row.ordinal, row.generation, extension.id(),
++                    /*private_mode=*/false, grant));
++      applied = true;
++      break;
++    }
++    ASSERT_TRUE(applied) << "fixture extension missing from policy snapshot";
++  }
++
++  void SetGrantThroughControlPanel(const extensions::Extension& extension,
++                                   ExtensionAgentGrant grant) {
++    PrometheusExtensionPolicyService* policy =
++        PrometheusExtensionPolicyServiceFactory::GetForProfile(
++            browser()->profile());
++    ASSERT_TRUE(policy);
++    std::optional<size_t> ordinal;
++    ASSERT_TRUE(NavigateToURL(
++        active_web_contents(),
++        GURL(chrome::kChromeUIPrometheusControlPanelURL)));
++    ASSERT_TRUE(content::WaitForLoadStop(active_web_contents()));
++    ASSERT_TRUE(base::test::RunUntil([&] {
++      return content::EvalJs(
++                 active_web_contents(),
++                 "window.prometheusControlObserverCountForTesting > 0")
++          .ExtractBool();
++    }));
++    const std::string grant_value =
++        grant == ExtensionAgentGrant::kReadOnly ? "read_only" : "interact";
++    ASSERT_TRUE(base::test::RunUntil([&] {
++      ordinal.reset();
++      const ExtensionPolicySnapshot snapshot = policy->GetSnapshot();
++      for (const ExtensionPolicyRow& row : snapshot.rows) {
++        const std::optional<std::string> row_id =
++            policy->ResolveExtensionIdForMutation(row.ordinal,
++                                                  row.generation);
++        if (row_id && *row_id == extension.id()) {
++          ordinal = row.ordinal;
++          break;
++        }
++      }
++      if (!ordinal) {
++        return false;
++      }
++      return content::EvalJs(
++                 active_web_contents(),
++                 base::StrCat({
++                     "!!document.querySelector('[data-extension-ordinal=\"",
++                     base::NumberToString(*ordinal), "\"]')"}))
++          .ExtractBool();
++    })) << "fixture extension row never appeared in the Control Panel";
++    ASSERT_TRUE(ordinal.has_value());
++    ASSERT_TRUE(content::EvalJs(
++        active_web_contents(),
++        base::StrCat({
++            "(function(){const row=document.querySelector(",
++            "'[data-extension-ordinal=\"", base::NumberToString(*ordinal),
++            "\"]');if(!row)return false;row.click();",
++            "const choice=document.querySelector(",
++            "'[data-extension-policy-focus=\"",
++            base::NumberToString(*ordinal), ":regular:", grant_value,
++            "\"]');if(!choice)return false;choice.click();return true;})()"}))
++                    .ExtractBool());
++
++    if (grant == ExtensionAgentGrant::kInteract) {
++      ASSERT_TRUE(base::test::RunUntil([] {
++        return PrometheusRuntimeDialogWidgetForTesting() != nullptr;
++      }));
++      views::Widget* widget = PrometheusRuntimeDialogWidgetForTesting();
++      ASSERT_TRUE(widget);
++      views::DialogDelegate* dialog =
++          widget->widget_delegate()->AsDialogDelegate();
++      ASSERT_TRUE(dialog);
++      EXPECT_NE(std::u16string::npos,
++                dialog->GetWindowTitle().find(base::UTF8ToUTF16(
++                    extension.id().substr(extension.id().size() - 6))));
++      dialog->AcceptDialog();
++    }
++
++    ASSERT_TRUE(base::test::RunUntil([&] {
++      return policy->GetEffectiveGrant(extension.id(), browser()->profile(),
++                                       /*private_mode=*/false) == grant;
++    }));
++    ASSERT_TRUE(base::test::RunUntil([&] {
++      return content::EvalJs(
++                 active_web_contents(),
++                 "window.prometheusExtensionPolicyOperationForTesting?."
++                 "accepted === true")
++          .ExtractBool();
++    }));
++  }
++
++  AgentSessionRegistry agent_session_registry_{4, base::Minutes(5)};
++  PrometheusAgentService agent_service_{&agent_session_registry_};
+ };
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+@@ -110,34 +300,69 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+       LoadFixture(&fixture, &loader);
+   ASSERT_TRUE(extension);
+ 
+-  ASSERT_TRUE(NavigateToURL(active_web_contents(),
+-                            extension->GetResourceURL("options.html")));
+-  EXPECT_EQ("Prometheus synthetic helper options",
+-            content::EvalJs(active_web_contents(), "document.title"));
+-  EXPECT_EQ("", content::EvalJs(active_web_contents(),
+-                                "document.querySelector('#fixture-label').value"));
+-
+-  PrometheusExtensionAdmissionEvidence evidence;
+-  EXPECT_FALSE(PrometheusExtensionPageAdapter::EvaluateAdmissionForTesting(
+-                   AgentRouteName::kReadPage, ExtensionAgentGrant::kBlocked,
+-                   evidence)
+-                   .allowed);
+-  EXPECT_TRUE(PrometheusExtensionPageAdapter::EvaluateAdmissionForTesting(
+-                  AgentRouteName::kReadPage, ExtensionAgentGrant::kReadOnly,
+-                  evidence)
+-                  .allowed);
+-  EXPECT_TRUE(PrometheusExtensionPageAdapter::EvaluateAdmissionForTesting(
+-                  AgentRouteName::kTypeText, ExtensionAgentGrant::kInteract,
+-                  evidence)
+-                  .allowed);
+-  const auto script =
+-      PrometheusExtensionPageAdapter::EvaluateAdmissionForTesting(
+-          AgentRouteName::kExecuteJs, ExtensionAgentGrant::kInteract, evidence);
+-  EXPECT_FALSE(script.allowed);
+-  EXPECT_EQ(PrometheusExtensionAdmissionDenial::kScriptDenied, script.denial);
+-
+-  EXPECT_TRUE(FixtureMatrixImplementedForTesting())
+-      << "retained RED: password-manager-like lifecycle and isolation";
++  extensions::ExtensionHostTestHelper popup_waiter(browser()->profile(),
++                                                    extension->id());
++  popup_waiter.RestrictToType(
++      extensions::mojom::ViewType::kExtensionPopup);
++  std::unique_ptr<ExtensionActionTestHelper> action_helper =
++      ExtensionActionTestHelper::Create(browser());
++  ASSERT_TRUE(action_helper->HasAction(extension->id()));
++  action_helper->Press(extension->id());
++  extensions::ExtensionHost* popup_host =
++      popup_waiter.WaitForHostCompletedFirstLoad();
++  ASSERT_TRUE(popup_host);
++  content::WebContents* popup_contents = popup_host->host_contents();
++  ASSERT_TRUE(popup_contents);
++
++  PrometheusExtensionSurfaceResolver resolver(
++      PrometheusExtensionPolicyServiceFactory::GetForProfile(
++          browser()->profile()));
++  auto popup_resolution = resolver.Resolve(
++      browser(), active_tab(), AgentExtensionSurfaceSelector::kPopup);
++  ASSERT_TRUE(popup_resolution.has_value())
++      << popup_resolution.error().message;
++  EXPECT_EQ(PrometheusExtensionSurfaceKind::kPopup,
++            popup_resolution->kind);
++  EXPECT_EQ(extension->id(), popup_resolution->extension_id);
++
++  const std::string session_id = CreateAgentSession();
++  ASSERT_FALSE(session_id.empty());
++  AgentRouteRequest read =
++      PageRequest(AgentRouteName::kReadPage, session_id,
++                  AgentExtensionSurfaceSelector::kPopup);
++  AgentRouteResult blocked = ExecuteAgentRequest(read);
++  EXPECT_FALSE(blocked.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, blocked.error_code);
++  EXPECT_TRUE(action_helper->HidePopup());
++
++  ASSERT_NO_FATAL_FAILURE(SetGrantThroughControlPanel(
++      *extension, ExtensionAgentGrant::kReadOnly));
++  extensions::ExtensionHostTestHelper read_popup_waiter(browser()->profile(),
++                                                         extension->id());
++  read_popup_waiter.RestrictToType(
++      extensions::mojom::ViewType::kExtensionPopup);
++  action_helper->Press(extension->id());
++  popup_host = read_popup_waiter.WaitForHostCompletedFirstLoad();
++  ASSERT_TRUE(popup_host);
++  popup_contents = popup_host->host_contents();
++  ASSERT_TRUE(popup_contents);
++  AgentRouteResult visible = ExecuteAgentRequest(read);
++  ASSERT_TRUE(visible.ok) << visible.message;
++  ASSERT_TRUE(visible.page_result.has_value());
++  EXPECT_NE(std::string::npos,
++            visible.page_result->visible_text.find("Synthetic account"));
++
++  AgentRouteRequest script =
++      PageRequest(AgentRouteName::kExecuteJs, session_id,
++                  AgentExtensionSurfaceSelector::kPopup);
++  script.page_request->javascript = "document.title";
++  AgentRouteResult script_denied = ExecuteAgentRequest(script);
++  EXPECT_FALSE(script_denied.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, script_denied.error_code);
++  EXPECT_TRUE(action_helper->HidePopup());
++
++  ASSERT_NO_FATAL_FAILURE(SetGrantThroughControlPanel(
++      *extension, ExtensionAgentGrant::kInteract));
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+@@ -173,8 +398,6 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+             policy->GetEffectiveGrant(extension->id(), browser()->profile(),
+                                       true));
+ 
+-  EXPECT_TRUE(FixtureMatrixImplementedForTesting())
+-      << "retained RED: DNR behavior and manifest-permission isolation";
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+@@ -199,8 +422,6 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+       PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
+           false, active_web_contents()->GetLastCommittedURL()));
+ 
+-  EXPECT_TRUE(FixtureMatrixImplementedForTesting())
+-      << "retained RED: content-script DOM remains ordinary HTTP page data";
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+@@ -213,32 +434,102 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+       LoadFixture(&fixture, &loader);
+   ASSERT_TRUE(extension);
+ 
+-  ASSERT_TRUE(NavigateToURL(active_web_contents(),
+-                            extension->GetResourceURL("side_panel.html")));
+-  EXPECT_EQ("Prometheus side panel fixture",
+-            content::EvalJs(active_web_contents(), "document.title"));
+-
+-  PrometheusExtensionSurfaceEvidence evidence;
+-  evidence.selector = AgentExtensionSurfaceSelector::kSidePanel;
+-  evidence.observed_context =
+-      PrometheusExtensionObservedContext::kSidePanel;
+-  EXPECT_TRUE(
+-      PrometheusExtensionSurfaceResolver::ClassifyEvidenceForTesting(evidence)
+-          .accepted());
+-  evidence.visible = false;
+-  const auto hidden =
+-      PrometheusExtensionSurfaceResolver::ClassifyEvidenceForTesting(evidence);
+-  EXPECT_FALSE(hidden.accepted());
+-  EXPECT_EQ(PrometheusExtensionSurfaceDenial::kHiddenSurface, hidden.denial);
+-  evidence.visible = true;
+-  evidence.observed_context =
+-      PrometheusExtensionObservedContext::kDeveloperTools;
+-  EXPECT_FALSE(
+-      PrometheusExtensionSurfaceResolver::ClassifyEvidenceForTesting(evidence)
+-          .accepted());
+-
+-  EXPECT_TRUE(FixtureMatrixImplementedForTesting())
+-      << "retained RED: only an active visible side panel is routable";
++  ASSERT_NO_FATAL_FAILURE(SetGrantThroughControlPanel(
++      *extension, ExtensionAgentGrant::kReadOnly));
++  extensions::ExtensionHostTestHelper panel_waiter(browser()->profile(),
++                                                    extension->id());
++  panel_waiter.RestrictToType(
++      extensions::mojom::ViewType::kExtensionSidePanel);
++  extensions::side_panel_util::OpenGlobalExtensionSidePanel(
++      *browser(), active_web_contents(), extension->id());
++  extensions::ExtensionHost* panel_host =
++      panel_waiter.WaitForHostCompletedFirstLoad();
++  ASSERT_TRUE(panel_host);
++  content::WebContents* panel_contents = panel_host->host_contents();
++  ASSERT_TRUE(panel_contents);
++
++  PrometheusExtensionSurfaceResolver resolver(
++      PrometheusExtensionPolicyServiceFactory::GetForProfile(
++          browser()->profile()));
++  ASSERT_TRUE(base::test::RunUntil([&]() {
++    return resolver
++        .Resolve(browser(), active_tab(),
++                 AgentExtensionSurfaceSelector::kSidePanel)
++        .has_value();
++  }));
++  auto panel_resolution = resolver.Resolve(
++      browser(), active_tab(), AgentExtensionSurfaceSelector::kSidePanel);
++  ASSERT_TRUE(panel_resolution.has_value())
++      << panel_resolution.error().message;
++  EXPECT_EQ(PrometheusExtensionSurfaceKind::kSidePanel,
++            panel_resolution->kind);
++  EXPECT_EQ(extension->id(), panel_resolution->extension_id);
++
++  const std::string session_id = CreateAgentSession();
++  ASSERT_FALSE(session_id.empty());
++  AgentRouteRequest read =
++      PageRequest(AgentRouteName::kReadPage, session_id,
++                  AgentExtensionSurfaceSelector::kSidePanel);
++  AgentRouteResult visible = ExecuteAgentRequest(read);
++  ASSERT_TRUE(visible.ok) << visible.message;
++  ASSERT_TRUE(visible.page_result.has_value());
++  EXPECT_NE(std::string::npos,
++            visible.page_result->visible_text.find("Run local tool"));
++
++  extensions::side_panel_util::CloseGlobalExtensionSidePanel(
++      browser(), extension->id());
++  ASSERT_TRUE(base::test::RunUntil([&]() {
++    return !resolver
++                .Resolve(browser(), active_tab(),
++                         AgentExtensionSurfaceSelector::kSidePanel)
++                .has_value();
++  }));
++  ASSERT_NO_FATAL_FAILURE(SetGrantThroughControlPanel(
++      *extension, ExtensionAgentGrant::kInteract));
++
++  extensions::ExtensionHostTestHelper interact_panel_waiter(
++      browser()->profile(), extension->id());
++  interact_panel_waiter.RestrictToType(
++      extensions::mojom::ViewType::kExtensionSidePanel);
++  extensions::side_panel_util::OpenGlobalExtensionSidePanel(
++      *browser(), active_web_contents(), extension->id());
++  panel_host = interact_panel_waiter.WaitForHostCompletedFirstLoad();
++  ASSERT_TRUE(panel_host);
++  panel_contents = panel_host->host_contents();
++  ASSERT_TRUE(panel_contents);
++  ASSERT_TRUE(base::test::RunUntil([&]() {
++    return resolver
++        .Resolve(browser(), active_tab(),
++                 AgentExtensionSurfaceSelector::kSidePanel)
++        .has_value();
++  }));
++
++  AgentRouteRequest type =
++      PageRequest(AgentRouteName::kTypeText, session_id,
++                  AgentExtensionSurfaceSelector::kSidePanel);
++  type.page_request->action.element.element_ref = SnapshotInputRef(
++      session_id, AgentExtensionSurfaceSelector::kSidePanel,
++      "prometheus-fixture-tool-value");
++  ASSERT_FALSE(type.page_request->action.element.element_ref->empty());
++  type.page_request->action.text = "agent-panel-value";
++  AgentRouteResult typed = ExecuteAgentRequest(type);
++  ASSERT_TRUE(typed.ok) << typed.message;
++  EXPECT_EQ("agent-panel-value",
++            content::EvalJs(
++                panel_contents,
++                "document.querySelector('#fixture-tool-value').value"));
++
++  extensions::side_panel_util::CloseGlobalExtensionSidePanel(
++      browser(), extension->id());
++  ASSERT_TRUE(base::test::RunUntil([&]() {
++    return !resolver
++                .Resolve(browser(), active_tab(),
++                         AgentExtensionSurfaceSelector::kSidePanel)
++                .has_value();
++  }));
++  AgentRouteResult closed = ExecuteAgentRequest(read);
++  EXPECT_FALSE(closed.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, closed.error_code);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+@@ -282,12 +573,28 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+     EXPECT_TRUE(registry->enabled_extensions().Contains(extension_id));
+   }
+ 
+-  PrometheusExtensionSurfaceEvidence worker_evidence;
+-  worker_evidence.observed_context =
+-      PrometheusExtensionObservedContext::kBackgroundContents;
+-  EXPECT_FALSE(PrometheusExtensionSurfaceResolver::ClassifyEvidenceForTesting(
+-                   worker_evidence)
+-                   .accepted());
++  ASSERT_TRUE(NavigateToURL(active_web_contents(),
++                            extension->GetResourceURL("options.html")));
++  ASSERT_NO_FATAL_FAILURE(
++      SetGrant(*extension, ExtensionAgentGrant::kReadOnly));
++  const std::string session_id = CreateAgentSession();
++  ASSERT_FALSE(session_id.empty());
++  AgentRouteRequest options_read =
++      PageRequest(AgentRouteName::kReadPage, session_id);
++  AgentRouteResult visible_options = ExecuteAgentRequest(options_read);
++  ASSERT_TRUE(visible_options.ok) << visible_options.message;
++  ASSERT_TRUE(visible_options.page_result.has_value());
++  EXPECT_NE(std::string::npos,
++            visible_options.page_result->visible_text.find(
++                "Refresh local state"));
++
++  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
++      browser(), GURL("about:blank#hidden-extension-target"),
++      WindowOpenDisposition::NEW_FOREGROUND_TAB,
++      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
++  AgentRouteResult hidden_options = ExecuteAgentRequest(options_read);
++  EXPECT_FALSE(hidden_options.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, hidden_options.error_code);
+ 
+   {
+     extensions::TestExtensionRegistryObserver observer(registry, extension_id);
+@@ -298,8 +605,6 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionFixturesBrowserTest,
+     EXPECT_FALSE(registry->GetInstalledExtension(extension_id));
+   }
+ 
+-  EXPECT_TRUE(FixtureMatrixImplementedForTesting())
+-      << "retained RED: developer lifecycle and worker isolation";
+ }
+ 
+ // Observation-only: this is not one of the five required MV3 acceptance
+diff --git a/chrome/browser/ui/views/prometheus/BUILD.gn b/chrome/browser/ui/views/prometheus/BUILD.gn
+index 41d4a1e184..6ad8573f8d 100644
+--- a/chrome/browser/ui/views/prometheus/BUILD.gn
++++ b/chrome/browser/ui/views/prometheus/BUILD.gn
+@@ -138,6 +138,7 @@ source_set("browser_tests") {
+     "//chrome/browser/themes",
+     "//chrome/browser/ui",
+     "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/extensions:test_support",
+     "//chrome/browser/ui/views/bubble",
+     "//chrome/browser/ui/views/frame",
+     "//chrome/browser/ui/views/side_panel",
+@@ -149,6 +150,7 @@ source_set("browser_tests") {
+     "//components/prefs",
+     "//content/public/browser",
+     "//content/test:test_support",
++    "//extensions/browser:test_support",
+     "//extensions:test_support",
+     "//net",
+     "//net:test_support",
+diff --git a/chrome/test/data/prometheus/extensions/side_panel_tooling/side_panel.html b/chrome/test/data/prometheus/extensions/side_panel_tooling/side_panel.html
+index 666802080f..e405873ff5 100644
+--- a/chrome/test/data/prometheus/extensions/side_panel_tooling/side_panel.html
++++ b/chrome/test/data/prometheus/extensions/side_panel_tooling/side_panel.html
+@@ -6,6 +6,9 @@
+   </head>
+   <body>
+     <button id="fixture-tool" type="button">Run local tool</button>
++    <label for="fixture-tool-value">Local tool value</label>
++    <input id="fixture-tool-value"
++           aria-label="prometheus-fixture-tool-value">
+     <output id="fixture-tool-status">idle</output>
+     <script src="side_panel.js"></script>
+   </body>
+-- 
+2.54.0 (Apple Git-157)
+

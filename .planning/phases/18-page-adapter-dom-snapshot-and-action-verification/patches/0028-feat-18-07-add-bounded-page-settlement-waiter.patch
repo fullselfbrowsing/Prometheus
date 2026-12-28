@@ -1,0 +1,362 @@
+From 1bf1b5556a223f0e170e830f18ba7c3cbf8344a8 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:31:15 -0500
+Subject: [PATCH 28/38] feat(18-07): add bounded page settlement waiter
+
+- wrap PageSettledMonitor with its concrete default delegate
+- race an independent eight-second timeout against readiness
+- report target destruction and all other completions asynchronously exactly once
+---
+ chrome/browser/prometheus/BUILD.gn            |  14 ++
+ .../prometheus/prometheus_page_waiter.cc      | 122 ++++++++++++++++++
+ .../prometheus/prometheus_page_waiter.h       |  85 ++++++++++++
+ .../prometheus_page_waiter_unittest.cc        |  56 ++++----
+ 4 files changed, 246 insertions(+), 31 deletions(-)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_waiter.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_waiter.h
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 8718c6b189..98771dfcbb 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -153,6 +153,19 @@ source_set("prometheus_page_adapter") {
+   ]
+ }
+ 
++source_set("prometheus_page_waiter") {
++  sources = [
++    "prometheus_page_waiter.cc",
++    "prometheus_page_waiter.h",
++  ]
++
++  deps = [
++    "//base",
++    "//components/page_content_annotations/content/browser",
++    "//content/public/browser",
++  ]
++}
++
+ source_set("prometheus_agent_service") {
+   sources = [
+     "prometheus_agent_service.cc",
+@@ -211,6 +224,7 @@ test("prometheus_unittests") {
+     ":prometheus_ask_fsb_handoff",
+     ":prometheus_chrome_mode",
+     ":prometheus_page_adapter",
++    ":prometheus_page_waiter",
+     ":prometheus_tab_state",
+     "//base",
+     "//chrome/browser/resources/prometheus:prometheus_resources",
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter.cc b/chrome/browser/prometheus/prometheus_page_waiter.cc
+new file mode 100644
+index 0000000000..df7bf49e33
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_waiter.cc
+@@ -0,0 +1,122 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_waiter.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "components/page_content_annotations/content/browser/page_settled_monitor.h"
++#include "content/public/browser/web_contents.h"
++
++namespace prometheus {
++
++namespace {
++
++constexpr base::TimeDelta kPrometheusPageWaitTimeout = base::Seconds(8);
++
++}  // namespace
++
++PrometheusPageWaiter::PrometheusPageWaiter()
++    : timeout_(kPrometheusPageWaitTimeout) {}
++
++PrometheusPageWaiter::PrometheusPageWaiter(
++    base::TimeDelta timeout_for_testing,
++    StartMonitorCallback start_monitor_for_testing)
++    : timeout_(timeout_for_testing),
++      start_monitor_for_testing_(std::move(start_monitor_for_testing)) {
++  CHECK(timeout_.is_positive());
++  CHECK(start_monitor_for_testing_);
++}
++
++PrometheusPageWaiter::~PrometheusPageWaiter() = default;
++
++void PrometheusPageWaiter::Wait(content::RenderFrameHost* target_frame,
++                                CompletionCallback callback) {
++  CHECK(callback);
++  CHECK(!wait_started_);
++  wait_started_ = true;
++  completion_callback_ = std::move(callback);
++
++  content::WebContents* web_contents =
++      target_frame ? content::WebContents::FromRenderFrameHost(target_frame)
++                   : nullptr;
++  if (!web_contents) {
++    Complete(PrometheusWaitResult{.target_gone = true});
++    return;
++  }
++
++  Observe(web_contents);
++
++  // The default PageSettledMonitor delegate has a 10-second component
++  // completion timeout. Start Prometheus's independent 8-second cap first, so
++  // the default delegate's result-less timeout callback cannot be mislabeled
++  // as verified settlement. A custom delegate is intentionally not used.
++  timeout_timer_.Start(FROM_HERE, timeout_,
++                       base::BindOnce(&PrometheusPageWaiter::OnTimeout,
++                                      weak_factory_.GetWeakPtr()));
++
++  base::OnceClosure ready_callback = base::BindOnce(
++      &PrometheusPageWaiter::OnSettled, weak_factory_.GetWeakPtr());
++  if (start_monitor_for_testing_) {
++    start_monitor_for_testing_.Run(target_frame, web_contents,
++                                   std::move(ready_callback));
++    return;
++  }
++
++  StartPageSettledMonitor(target_frame, web_contents,
++                          std::move(ready_callback));
++}
++
++void PrometheusPageWaiter::WebContentsDestroyed() {
++  handling_web_contents_destruction_ = true;
++  Complete(PrometheusWaitResult{.target_gone = true});
++  handling_web_contents_destruction_ = false;
++}
++
++void PrometheusPageWaiter::StartPageSettledMonitor(
++    content::RenderFrameHost* target_frame,
++    content::WebContents* web_contents,
++    base::OnceClosure ready_callback) {
++  auto delegate =
++      std::make_unique<page_content_annotations::PageSettledMonitor::Delegate>(
++          page_content_annotations::PageSettledMonitor::PageStabilityConfig{
++              .supports_paint_stability = false});
++  page_settled_monitor_ =
++      std::make_unique<page_content_annotations::PageSettledMonitor>(
++          target_frame, std::move(delegate));
++  page_settled_monitor_->Wait(web_contents, std::move(ready_callback));
++}
++
++void PrometheusPageWaiter::OnSettled() {
++  Complete(PrometheusWaitResult{.settled = true});
++}
++
++void PrometheusPageWaiter::OnTimeout() {
++  Complete(PrometheusWaitResult{.timed_out = true});
++}
++
++void PrometheusPageWaiter::Complete(PrometheusWaitResult result) {
++  if (completed_) {
++    return;
++  }
++  completed_ = true;
++
++  timeout_timer_.Stop();
++  if (!handling_web_contents_destruction_) {
++    Observe(nullptr);
++  }
++  page_settled_monitor_.reset();
++  weak_factory_.InvalidateWeakPtrs();
++
++  CHECK(completion_callback_);
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(std::move(completion_callback_), result));
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter.h b/chrome/browser/prometheus/prometheus_page_waiter.h
+new file mode 100644
+index 0000000000..b56c190037
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_waiter.h
+@@ -0,0 +1,85 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_WAITER_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_WAITER_H_
++
++#include <memory>
++
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "content/public/browser/web_contents_observer.h"
++
++namespace content {
++class RenderFrameHost;
++class WebContents;
++}  // namespace content
++
++namespace page_content_annotations {
++class PageSettledMonitor;
++}  // namespace page_content_annotations
++
++namespace prometheus {
++
++struct PrometheusWaitResult {
++  bool settled = false;
++  bool timed_out = false;
++  bool target_gone = false;
++};
++
++// Performs one bounded post-action wait. A waiter is deliberately one-shot so
++// callbacks from one action can never be mistaken for another action's result.
++class PrometheusPageWaiter : public content::WebContentsObserver {
++ public:
++  using CompletionCallback = base::OnceCallback<void(PrometheusWaitResult)>;
++  using StartMonitorCallback =
++      base::RepeatingCallback<void(content::RenderFrameHost*,
++                                   content::WebContents*,
++                                   base::OnceClosure)>;
++
++  PrometheusPageWaiter();
++
++  // Testing-only seam for controlling monitor readiness without a live
++  // renderer and for advancing the independent timeout with mock time.
++  PrometheusPageWaiter(base::TimeDelta timeout_for_testing,
++                       StartMonitorCallback start_monitor_for_testing);
++
++  PrometheusPageWaiter(const PrometheusPageWaiter&) = delete;
++  PrometheusPageWaiter& operator=(const PrometheusPageWaiter&) = delete;
++
++  ~PrometheusPageWaiter() override;
++
++  // Starts this instance's only wait. The callback is always posted, including
++  // when the target is already gone or the monitor reports readiness inline.
++  void Wait(content::RenderFrameHost* target_frame,
++            CompletionCallback callback);
++
++ private:
++  // content::WebContentsObserver:
++  void WebContentsDestroyed() override;
++
++  void StartPageSettledMonitor(content::RenderFrameHost* target_frame,
++                               content::WebContents* web_contents,
++                               base::OnceClosure ready_callback);
++  void OnSettled();
++  void OnTimeout();
++  void Complete(PrometheusWaitResult result);
++
++  const base::TimeDelta timeout_;
++  StartMonitorCallback start_monitor_for_testing_;
++  std::unique_ptr<page_content_annotations::PageSettledMonitor>
++      page_settled_monitor_;
++  CompletionCallback completion_callback_;
++  base::OneShotTimer timeout_timer_;
++  bool wait_started_ = false;
++  bool completed_ = false;
++  bool handling_web_contents_destruction_ = false;
++  base::WeakPtrFactory<PrometheusPageWaiter> weak_factory_{this};
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_WAITER_H_
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc b/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+index 2166d3822e..dc2c19099f 100644
+--- a/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+@@ -39,13 +39,12 @@ TEST_F(PrometheusPageWaiterTest, SettledCallbackIsAlwaysAsynchronous) {
+ 
+   int completion_count = 0;
+   std::optional<PrometheusWaitResult> result;
+-  waiter.Wait(
+-      main_rfh(),
+-      base::BindLambdaForTesting(
+-          [&completion_count, &result](PrometheusWaitResult wait_result) {
+-            ++completion_count;
+-            result = wait_result;
+-          }));
++  waiter.Wait(main_rfh(),
++              base::BindLambdaForTesting([&completion_count, &result](
++                                             PrometheusWaitResult wait_result) {
++                ++completion_count;
++                result = wait_result;
++              }));
+ 
+   ASSERT_TRUE(monitor_ready);
+   std::move(monitor_ready).Run();
+@@ -71,13 +70,12 @@ TEST_F(PrometheusPageWaiterTest, IndependentTimeoutWinsAndLateReadyIsIgnored) {
+ 
+   int completion_count = 0;
+   std::optional<PrometheusWaitResult> result;
+-  waiter.Wait(
+-      main_rfh(),
+-      base::BindLambdaForTesting(
+-          [&completion_count, &result](PrometheusWaitResult wait_result) {
+-            ++completion_count;
+-            result = wait_result;
+-          }));
++  waiter.Wait(main_rfh(),
++              base::BindLambdaForTesting([&completion_count, &result](
++                                             PrometheusWaitResult wait_result) {
++                ++completion_count;
++                result = wait_result;
++              }));
+ 
+   task_environment()->FastForwardBy(base::Seconds(7));
+   EXPECT_EQ(0, completion_count);
+@@ -101,19 +99,16 @@ TEST_F(PrometheusPageWaiterTest, MissingTargetCompletesAsynchronously) {
+       base::Seconds(8),
+       base::BindLambdaForTesting(
+           [&monitor_started](content::RenderFrameHost*, content::WebContents*,
+-                             base::OnceClosure) {
+-            monitor_started = true;
+-          }));
++                             base::OnceClosure) { monitor_started = true; }));
+ 
+   int completion_count = 0;
+   std::optional<PrometheusWaitResult> result;
+-  waiter.Wait(
+-      nullptr,
+-      base::BindLambdaForTesting(
+-          [&completion_count, &result](PrometheusWaitResult wait_result) {
+-            ++completion_count;
+-            result = wait_result;
+-          }));
++  waiter.Wait(nullptr,
++              base::BindLambdaForTesting([&completion_count, &result](
++                                             PrometheusWaitResult wait_result) {
++                ++completion_count;
++                result = wait_result;
++              }));
+ 
+   EXPECT_EQ(0, completion_count);
+   EXPECT_FALSE(monitor_started);
+@@ -139,13 +134,12 @@ TEST_F(PrometheusPageWaiterTest,
+ 
+   int completion_count = 0;
+   std::optional<PrometheusWaitResult> result;
+-  waiter.Wait(
+-      main_rfh(),
+-      base::BindLambdaForTesting(
+-          [&completion_count, &result](PrometheusWaitResult wait_result) {
+-            ++completion_count;
+-            result = wait_result;
+-          }));
++  waiter.Wait(main_rfh(),
++              base::BindLambdaForTesting([&completion_count, &result](
++                                             PrometheusWaitResult wait_result) {
++                ++completion_count;
++                result = wait_result;
++              }));
+ 
+   DeleteContents();
+   EXPECT_EQ(0, completion_count);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,1382 @@
+From 696d11a9d23d40a1d8e824b5f61506e4886a5bd6 Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 12:44:49 -0500
+Subject: [PATCH 36/38] fix(22): WR-02 exercise packaged smoke through live
+ routes
+
+---
+ chrome/browser/prometheus/BUILD.gn            |   5 +
+ .../prometheus/prometheus_agent_gateway.h     |   4 +
+ .../prometheus_browser_main_extra_parts.cc    |  27 +-
+ .../prometheus_browser_main_extra_parts.h     |   3 +
+ ...theus_extension_policy_service_unittest.cc |   6 +
+ .../prometheus_extension_policy_types.cc      |   6 +-
+ .../prometheus_extension_smoke_browsertest.cc |  80 +-
+ .../prometheus_extension_smoke_controller.cc  | 686 ++++++++++++++++--
+ .../prometheus_extension_smoke_controller.h   |  59 +-
+ .../resources/prometheus/prometheus_webui.js  |   8 +-
+ .../developer_workflow/options.html           |   3 +-
+ 11 files changed, 809 insertions(+), 78 deletions(-)
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 14b2bf851c..8f474da765 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -682,6 +682,7 @@ source_set("prometheus_extension_smoke_controller") {
+   ]
+ 
+   deps = [
++    ":prometheus_agent_gateway",
+     ":prometheus_extension_policy_service",
+     ":prometheus_extension_policy_types",
+     ":prometheus_extension_smoke_bootstrap",
+@@ -689,10 +690,14 @@ source_set("prometheus_extension_smoke_controller") {
+     "//chrome/browser/profiles",
+     "//chrome/browser/ui",
+     "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/views/prometheus:runtime_dialogs_api",
+     "//chrome/common",
++    "//components/tabs:public",
+     "//content/public/browser",
+     "//extensions/browser",
+     "//extensions/common",
++    "//net",
++    "//services/network/public/cpp",
+     "//third_party/blink/public/common",
+     "//ui/base",
+     "//ui/gfx",
+diff --git a/chrome/browser/prometheus/prometheus_agent_gateway.h b/chrome/browser/prometheus/prometheus_agent_gateway.h
+index 84a09ae74a..bfc1446a6c 100644
+--- a/chrome/browser/prometheus/prometheus_agent_gateway.h
++++ b/chrome/browser/prometheus/prometheus_agent_gateway.h
+@@ -31,6 +31,8 @@ class BrowserWindowInterface;
+ 
+ namespace prometheus {
+ 
++class PrometheusExtensionSmokeController;
++
+ inline constexpr size_t kMaxGatewayRuntimeTaskOwners = 1024;
+ inline constexpr size_t kMaxGatewayDiscoveryOperations = 512;
+ 
+@@ -180,6 +182,8 @@ class PrometheusAgentGateway {
+   }
+ 
+  private:
++  friend class PrometheusExtensionSmokeController;
++
+   class IOThreadData;
+ 
+   struct SessionBinding {
+diff --git a/chrome/browser/prometheus/prometheus_browser_main_extra_parts.cc b/chrome/browser/prometheus/prometheus_browser_main_extra_parts.cc
+index 2ef3d3f559..70db3a69c5 100644
+--- a/chrome/browser/prometheus/prometheus_browser_main_extra_parts.cc
++++ b/chrome/browser/prometheus/prometheus_browser_main_extra_parts.cc
+@@ -38,6 +38,7 @@
+ #include "chrome/browser/prometheus/prometheus_runtime_transport_codec.h"
+ #include "chrome/browser/prometheus/prometheus_supervision_profile_service.h"
+ #include "chrome/browser/prometheus/prometheus_supervision_profile_service_factory.h"
++#include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h"
+ #include "chrome/browser/ui/browser_window/public/browser_collection.h"
+ #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+@@ -3106,9 +3107,9 @@ void PrometheusBrowserMainExtraParts::PostBrowserStart() {
+   const base::CommandLine& command_line =
+       *base::CommandLine::ForCurrentProcess();
+ 
+-  // Independent of the Agent gateway/endpoint-descriptor path below: the
+-  // built-app extension lifecycle smoke only needs a live regular disposable
+-  // Browser, never a gateway.
++  // The built-app extension lifecycle smoke waits for both a live regular
++  // disposable Browser and the authenticated loopback gateway. Its policy and
++  // extension-surface evidence is produced through those production paths.
+   if (command_line.HasSwitch(kPrometheusExtensionSmokeBootstrapSwitch)) {
+     extension_smoke_browser_waiter_ =
+         std::make_unique<ExtensionSmokeBrowserWaiter>(base::BindOnce(
+@@ -3139,6 +3140,8 @@ void PrometheusBrowserMainExtraParts::PostBrowserStart() {
+ }
+ 
+ void PrometheusBrowserMainExtraParts::OnGatewayStarted(bool started) {
++  gateway_started_ = started;
++  MaybeStartExtensionSmoke();
+   if (!started || !gateway_ || supervision_test_composition_) {
+     return;
+   }
+@@ -3223,6 +3226,20 @@ void PrometheusBrowserMainExtraParts::OnExtensionSmokeBrowserReady(
+   if (!profile || !browser || extension_smoke_controller_) {
+     return;
+   }
++  extension_smoke_browser_ = browser->AsWeakPtr();
++  MaybeStartExtensionSmoke();
++}
++
++void PrometheusBrowserMainExtraParts::MaybeStartExtensionSmoke() {
++  if (extension_smoke_controller_ || !extension_smoke_browser_ ||
++      !gateway_started_ || !gateway_) {
++    return;
++  }
++  Browser* const browser = extension_smoke_browser_.get();
++  Profile* const profile = browser ? browser->profile() : nullptr;
++  if (!profile) {
++    return;
++  }
+ 
+ #if defined(OFFICIAL_BUILD)
+   constexpr bool kIsOfficialBuild = true;
+@@ -3242,7 +3259,7 @@ void PrometheusBrowserMainExtraParts::OnExtensionSmokeBrowserReady(
+     return;
+   }
+   extension_smoke_controller_ = PrometheusExtensionSmokeController::Create(
+-      std::move(bootstrap), profile, browser);
++      std::move(bootstrap), profile, browser, gateway_.get());
+ }
+ 
+ bool PrometheusBrowserMainExtraParts::BindSupervisionGatewayForTesting(
+@@ -3262,6 +3279,7 @@ void PrometheusBrowserMainExtraParts::UnbindSupervisionAgentForTesting() {
+ void PrometheusBrowserMainExtraParts::PostMainMessageLoopRun() {
+   weak_ptr_factory_.InvalidateWeakPtrs();
+   extension_smoke_browser_waiter_.reset();
++  extension_smoke_browser_.reset();
+   if (extension_smoke_controller_) {
+     extension_smoke_controller_->Shutdown();
+     extension_smoke_controller_.reset();
+@@ -3284,6 +3302,7 @@ void PrometheusBrowserMainExtraParts::PostMainMessageLoopRun() {
+     stopped.Run();
+     gateway_.reset();
+   }
++  gateway_started_ = false;
+   supervision_composition_.reset();
+ }
+ 
+diff --git a/chrome/browser/prometheus/prometheus_browser_main_extra_parts.h b/chrome/browser/prometheus/prometheus_browser_main_extra_parts.h
+index d781308bf7..e81157e825 100644
+--- a/chrome/browser/prometheus/prometheus_browser_main_extra_parts.h
++++ b/chrome/browser/prometheus/prometheus_browser_main_extra_parts.h
+@@ -109,6 +109,7 @@ class PrometheusBrowserMainExtraParts final
+ 
+   void OnGatewayStarted(bool started);
+   void OnExtensionSmokeBrowserReady(Profile* profile, Browser* browser);
++  void MaybeStartExtensionSmoke();
+ 
+   const bool is_integration_test_;
+   std::unique_ptr<PrometheusSupervisionComposition> supervision_composition_;
+@@ -117,6 +118,8 @@ class PrometheusBrowserMainExtraParts final
+   std::unique_ptr<PrometheusAgentGateway> gateway_;
+   std::unique_ptr<ExtensionSmokeBrowserWaiter> extension_smoke_browser_waiter_;
+   std::unique_ptr<PrometheusExtensionSmokeController> extension_smoke_controller_;
++  base::WeakPtr<Browser> extension_smoke_browser_;
++  bool gateway_started_ = false;
+   base::WeakPtrFactory<PrometheusBrowserMainExtraParts> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/prometheus/prometheus_extension_policy_service_unittest.cc b/chrome/browser/prometheus/prometheus_extension_policy_service_unittest.cc
+index 987bad4e14..8a932416bc 100644
+--- a/chrome/browser/prometheus/prometheus_extension_policy_service_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_policy_service_unittest.cc
+@@ -119,6 +119,12 @@ TEST(PrometheusExtensionPolicyTypesTest,
+             ExtensionAgentGrantFromString("Read only"));
+   EXPECT_EQ(ExtensionAgentGrant::kInteract,
+             ExtensionAgentGrantFromString("Interact"));
++  EXPECT_EQ(ExtensionAgentGrant::kBlocked,
++            ExtensionAgentGrantFromString("blocked"));
++  EXPECT_EQ(ExtensionAgentGrant::kReadOnly,
++            ExtensionAgentGrantFromString("read_only"));
++  EXPECT_EQ(ExtensionAgentGrant::kInteract,
++            ExtensionAgentGrantFromString("interact"));
+   EXPECT_EQ(std::nullopt, ExtensionAgentGrantFromString("allow"));
+ }
+ 
+diff --git a/chrome/browser/prometheus/prometheus_extension_policy_types.cc b/chrome/browser/prometheus/prometheus_extension_policy_types.cc
+index fa07b7ba5f..35a5f39272 100644
+--- a/chrome/browser/prometheus/prometheus_extension_policy_types.cc
++++ b/chrome/browser/prometheus/prometheus_extension_policy_types.cc
+@@ -64,13 +64,13 @@ std::string_view ExtensionAgentGrantToString(ExtensionAgentGrant grant) {
+ 
+ std::optional<ExtensionAgentGrant> ExtensionAgentGrantFromString(
+     std::string_view value) {
+-  if (value == "Blocked") {
++  if (value == "Blocked" || value == "blocked") {
+     return ExtensionAgentGrant::kBlocked;
+   }
+-  if (value == "Read only") {
++  if (value == "Read only" || value == "read_only") {
+     return ExtensionAgentGrant::kReadOnly;
+   }
+-  if (value == "Interact") {
++  if (value == "Interact" || value == "interact") {
+     return ExtensionAgentGrant::kInteract;
+   }
+   return std::nullopt;
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc b/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc
+index 273f398432..bf6ecff27c 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc
+@@ -10,16 +10,20 @@
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/files/scoped_temp_dir.h"
++#include "base/json/json_reader.h"
+ #include "base/path_service.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/test/bind.h"
+ #include "base/test/mock_log.h"
+ #include "base/test/run_until.h"
++#include "base/test/test_future.h"
+ #include "base/test/test_timeouts.h"
+ #include "base/threading/thread_restrictions.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/extensions/api/developer_private/developer_private_functions.h"
++#include "chrome/browser/prometheus/prometheus_agent_gateway.h"
++#include "chrome/browser/prometheus/prometheus_agent_profile_service_factory.h"
+ #include "chrome/browser/prometheus/prometheus_extension_smoke_bootstrap.h"
+ #include "chrome/browser/prometheus/prometheus_extension_smoke_controller.h"
+ #include "chrome/browser/prometheus/prometheus_runtime_test_bootstrap.h"
+@@ -58,7 +62,38 @@ using ::testing::SaveArg;
+ 
+ class PrometheusExtensionSmokeControllerBrowserTest
+     : public InProcessBrowserTest {
++ public:
++  PrometheusExtensionSmokeControllerBrowserTest() {
++    PrometheusAgentProfileServiceFactory::GetInstance();
++  }
++
+  protected:
++  void SetUpOnMainThread() override {
++    InProcessBrowserTest::SetUpOnMainThread();
++    ASSERT_TRUE(scratch_dir_.CreateUniqueTempDir());
++    PrometheusAgentGateway::Options options;
++    options.descriptor_path =
++        scratch_dir_.GetPath().AppendASCII("endpoint.json");
++    gateway_ = std::make_unique<PrometheusAgentGateway>(std::move(options));
++    gateway_->SetProfileSelectorForTesting(base::BindRepeating(
++        [](Profile* profile) { return profile; }, browser()->profile()));
++    gateway_->SetBrowserSelectorForTesting(base::BindRepeating(
++        [](BrowserWindowInterface* browser) { return browser; }, browser()));
++    base::test::TestFuture<bool> started;
++    gateway_->Start(started.GetCallback());
++    ASSERT_TRUE(started.Get());
++  }
++
++  void TearDownOnMainThread() override {
++    if (gateway_) {
++      base::test::TestFuture<void> stopped;
++      gateway_->Shutdown(stopped.GetCallback());
++      ASSERT_TRUE(stopped.Wait());
++      gateway_.reset();
++    }
++    InProcessBrowserTest::TearDownOnMainThread();
++  }
++
+   // Points a fresh bootstrap at the real, checked-in Plan-22-04
+   // developer_workflow fixture (chrome/test/data/prometheus/extensions/
+   // developer_workflow/) through the exact same strict, non-official,
+@@ -125,6 +160,7 @@ class PrometheusExtensionSmokeControllerBrowserTest
+ 
+   base::ScopedTempDir scratch_dir_;
+   base::FilePath result_path_;
++  std::unique_ptr<PrometheusAgentGateway> gateway_;
+ };
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+@@ -163,9 +199,11 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+ // cycle, real chrome.management.setEnabled() disable and re-enable clicks with
+ // both matching ExtensionRegistryObserver transitions observed, the local policy
+ // Blocked/Read-only/Interact matrix against the real
+-// PrometheusExtensionPolicyService, options routing plus service-worker
+-// background denial. The controller continues into the real remove/uninstall
+-// flow, but that final transition is not an authoritative assertion boundary.
++// PrometheusExtensionPolicyService through the real Control Panel and native
++// modal, then authenticated options read/action routing plus a typed denial for
++// the same extension tab once hidden. The controller continues into the real
++// remove/uninstall flow, but that final transition is not an authoritative
++// assertion boundary.
+ //
+ // ASSERTION BOUNDARY: kOptionsRoutingChecked.
+ //
+@@ -188,7 +226,7 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+ //
+ // kOptionsRoutingChecked is the highest clean boundary established by the data:
+ // both failed kComplete runs reached it with every install, inspect, reload,
+-// disable/enable, policy, options-routing, and background-denial field true.
++// disable/enable, policy, options-routing, and hidden-target-denial field true.
+ // RunUntil may observe a later stage if removal wins the race, so the assertion
+ // is monotonic. Shutdown intentionally terminalizes any still-running controller;
+ // therefore this boundary cannot honestly assert a succeeded terminal result
+@@ -227,19 +265,37 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+   std::unique_ptr<PrometheusExtensionSmokeController> controller =
+       PrometheusExtensionSmokeController::Create(std::move(bootstrap),
+                                                  browser()->profile(),
+-                                                 browser());
++                                                 browser(), gateway_.get());
+   ASSERT_TRUE(controller);
+ 
+   ASSERT_TRUE(base::test::RunUntil([&]() {
+     return controller->stage_for_testing() >=
+-           PrometheusExtensionSmokeStage::kOptionsRoutingChecked;
+-  })) << "smoke controller never reached kOptionsRoutingChecked";
++               PrometheusExtensionSmokeStage::kOptionsRoutingChecked ||
++           controller->outcome_for_testing() !=
++               PrometheusExtensionSmokeOutcome::kRunning;
++  })) << "smoke controller neither reached kOptionsRoutingChecked nor "
++         "reported a terminal outcome";
+ 
+   EXPECT_FALSE(controller->extension_id_for_testing().empty());
+   EXPECT_GE(controller->stage_for_testing(),
+-            PrometheusExtensionSmokeStage::kOptionsRoutingChecked);
++            PrometheusExtensionSmokeStage::kOptionsRoutingChecked)
++      << "smoke controller stopped at "
++      << PrometheusExtensionSmokeStageToString(
++             controller->stage_for_testing());
+ 
+   controller->Shutdown();
++
++  base::ScopedAllowBlockingForTesting allow_blocking;
++  std::string result_json;
++  ASSERT_TRUE(base::ReadFileToString(result_path_, &result_json));
++  std::optional<base::DictValue> record =
++      base::JSONReader::ReadDict(result_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(record.has_value());
++  EXPECT_TRUE(record->FindBool("policy_default_blocked").value_or(false));
++  EXPECT_TRUE(record->FindBool("policy_read_only_applied").value_or(false));
++  EXPECT_TRUE(record->FindBool("policy_interact_applied").value_or(false));
++  EXPECT_TRUE(record->FindBool("options_routing_visible").value_or(false));
++  EXPECT_TRUE(record->FindBool("hidden_target_denied").value_or(false));
+ }
+ 
+ // Create() must reject an OTR profile/browser pairing before ever touching
+@@ -259,7 +315,8 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+ 
+   std::unique_ptr<PrometheusExtensionSmokeController> controller =
+       PrometheusExtensionSmokeController::Create(std::move(bootstrap),
+-                                                 otr_profile, otr_browser);
++                                                 otr_profile, otr_browser,
++                                                 gateway_.get());
+   EXPECT_FALSE(controller);
+ 
+   CloseBrowserSynchronously(otr_browser);
+@@ -284,7 +341,8 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+ 
+   std::unique_ptr<PrometheusExtensionSmokeController> controller =
+       PrometheusExtensionSmokeController::Create(
+-          std::move(bootstrap), regular_profile, mismatched_browser);
++          std::move(bootstrap), regular_profile, mismatched_browser,
++          gateway_.get());
+   EXPECT_FALSE(controller);
+ 
+   CloseBrowserSynchronously(mismatched_browser);
+@@ -302,7 +360,7 @@ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
+   std::unique_ptr<PrometheusExtensionSmokeController> controller =
+       PrometheusExtensionSmokeController::Create(std::move(bootstrap),
+                                                  browser()->profile(),
+-                                                 browser());
++                                                 browser(), gateway_.get());
+   ASSERT_TRUE(controller);
+ 
+   controller->Shutdown();
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc b/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
+index 992d8efccb..d5baa099b6 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
+@@ -4,17 +4,22 @@
+ 
+ #include "chrome/browser/prometheus/prometheus_extension_smoke_controller.h"
+ 
++#include <algorithm>
+ #include <set>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/extensions/extension_uninstall_dialog.h"
++#include "chrome/browser/prometheus/prometheus_agent_gateway.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service.h"
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -22,11 +27,14 @@
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/views/prometheus/prometheus_runtime_dialogs.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "extensions/browser/extension_registry.h"
+@@ -35,6 +43,13 @@
+ #include "extensions/browser/process_map.h"
+ #include "extensions/browser/service_worker/worker_id.h"
+ #include "extensions/common/extension.h"
++#include "net/http/http_request_headers.h"
++#include "net/http/http_response_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/blink/public/common/input/web_mouse_event.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -64,9 +79,13 @@ constexpr base::TimeDelta kToggleActionableTimeout = base::Seconds(10);
+ constexpr base::TimeDelta kTransitionObservedTimeout = base::Seconds(20);
+ constexpr base::TimeDelta kExtensionReadyTimeout = base::Seconds(15);
+ constexpr base::TimeDelta kActivationSettledTimeout = base::Seconds(15);
++constexpr base::TimeDelta kControlPanelReadyTimeout = base::Seconds(15);
++constexpr base::TimeDelta kPolicyMutationTimeout = base::Seconds(15);
++constexpr base::TimeDelta kInteractConfirmationTimeout = base::Seconds(10);
+ constexpr base::TimeDelta kOptionsVisibleTimeout = base::Seconds(10);
+ constexpr base::TimeDelta kRemoveButtonActionableTimeout = base::Seconds(10);
+ constexpr base::TimeDelta kRemoveConfirmationTimeout = base::Seconds(10);
++constexpr size_t kMaxGatewaySmokeResponseBytes = 128 * 1024;
+ 
+ // Widget name of the real native uninstall confirmation dialog. Set as the
+ // ui::DialogModel internal name in
+@@ -76,6 +95,44 @@ constexpr base::TimeDelta kRemoveConfirmationTimeout = base::Seconds(10);
+ // views::Widget::Init() then copies into Widget::InitParams::name.
+ constexpr char kUninstallDialogWidgetName[] = "ExtensionUninstallDialog";
+ 
++std::string ControlPanelReadyProbeScript(size_t ordinal) {
++  return base::StrCat(
++      {"(function(){",
++       "if(!(window.prometheusControlObserverCountForTesting>0))",
++       "return 'observer_pending';",
++       "var row=document.querySelector('[data-extension-ordinal=\"",
++       base::NumberToString(ordinal), "\"]');",
++       "if(row)return 'ready';",
++       "return 'row_pending';",
++       "})()"});
++}
++
++std::string ControlPanelGrantClickScript(size_t ordinal,
++                                         std::string_view grant) {
++  return base::StrCat(
++      {"(function(){",
++       "var row=document.querySelector('[data-extension-ordinal=\"",
++       base::NumberToString(ordinal), "\"]');",
++       "if(!row)return 'missing_row';row.click();",
++       "var choice=document.querySelector('",
++       "[data-extension-policy-focus=\"", base::NumberToString(ordinal),
++       ":regular:", grant, "\"]');",
++       "if(!choice)return 'missing_choice';",
++       "if(choice.disabled)return 'disabled_choice';",
++       "if(choice.checked)return 'already_checked';",
++       "choice.click();return 'clicked';",
++       "})()"});
++}
++
++std::optional<base::DictValue> ParseGatewayJson(int status,
++                                                std::string_view body) {
++  if (status != 200 || body.empty() ||
++      body.size() > kMaxGatewaySmokeResponseBytes) {
++    return std::nullopt;
++  }
++  return base::JSONReader::ReadDict(body, base::JSON_PARSE_RFC);
++}
++
+ void LogChooserMismatch(bool has_controller,
+                         bool stage_ok,
+                         bool type_ok,
+@@ -715,8 +772,12 @@ std::string_view PrometheusExtensionSmokeStageToString(
+ PrometheusExtensionSmokeController::PrometheusExtensionSmokeController(
+     std::unique_ptr<PrometheusExtensionSmokeBootstrap> bootstrap,
+     Profile* profile,
+-    Browser* browser)
+-    : bootstrap_(std::move(bootstrap)), profile_(profile), browser_(browser) {
++    Browser* browser,
++    PrometheusAgentGateway* gateway)
++    : bootstrap_(std::move(bootstrap)),
++      profile_(profile),
++      browser_(browser),
++      gateway_(gateway) {
+   extensions::ExtensionRegistry* registry =
+       extensions::ExtensionRegistry::Get(profile_);
+   if (registry) {
+@@ -733,8 +794,10 @@ std::unique_ptr<PrometheusExtensionSmokeController>
+ PrometheusExtensionSmokeController::Create(
+     std::unique_ptr<PrometheusExtensionSmokeBootstrap> bootstrap,
+     Profile* profile,
+-    Browser* browser) {
+-  if (!bootstrap || !profile || !browser) {
++    Browser* browser,
++    PrometheusAgentGateway* gateway) {
++  if (!bootstrap || !profile || !browser || !gateway || !gateway->started_ ||
++      gateway->endpoint_.port() <= 0 || gateway->bearer_.empty()) {
+     return nullptr;
+   }
+   if (profile->IsOffTheRecord() || !profile->IsRegularProfile()) {
+@@ -744,7 +807,7 @@ PrometheusExtensionSmokeController::Create(
+     return nullptr;
+   }
+   auto controller = base::WrapUnique(new PrometheusExtensionSmokeController(
+-      std::move(bootstrap), profile, browser));
++      std::move(bootstrap), profile, browser, gateway));
+   controller->Start();
+   return controller;
+ }
+@@ -758,7 +821,10 @@ void PrometheusExtensionSmokeController::Shutdown() {
+   ++pending_wait_generation_;
+   pending_transition_ = PrometheusExtensionSmokePendingTransition::kNone;
+   manager_watcher_.reset();
++  control_watcher_.reset();
+   options_watcher_.reset();
++  hidden_probe_watcher_.reset();
++  gateway_loader_.reset();
+   registry_observation_.Reset();
+   if (outcome_ == PrometheusExtensionSmokeOutcome::kRunning) {
+     outcome_ = PrometheusExtensionSmokeOutcome::kFailed;
+@@ -1301,58 +1367,216 @@ void PrometheusExtensionSmokeController::ExercisePolicyGrants() {
+                                 /*private_mode=*/false) ==
+       ExtensionAgentGrant::kBlocked;
+ 
+-  const std::string id_suffix =
+-      extension_id_.size() >= kExtensionPolicyIdSuffixBytes
+-          ? extension_id_.substr(extension_id_.size() -
+-                                 kExtensionPolicyIdSuffixBytes)
+-          : extension_id_;
+   const ExtensionPolicySnapshot before_mutation = policy->GetSnapshot();
+-  std::optional<size_t> ordinal;
+   for (const ExtensionPolicyRow& row : before_mutation.rows) {
+-    if (row.id_suffix == id_suffix) {
+-      ordinal = row.ordinal;
++    const std::optional<std::string> resolved_id =
++        policy->ResolveExtensionIdForMutation(row.ordinal, row.generation);
++    if (resolved_id && *resolved_id == extension_id_) {
++      policy_ordinal_ = row.ordinal;
+       break;
+     }
+   }
+-  if (!ordinal) {
++  if (!policy_ordinal_) {
+     Fail(stage_, "policy_row_not_found");
+     return;
+   }
++  if (!policy_default_blocked_) {
++    Fail(stage_, "policy_default_not_blocked");
++    return;
++  }
++
++  OpenControlPanel();
++}
+ 
+-  const ExtensionPolicyMutationResult read_only_result =
+-      policy->SetRequestedGrantForExtension(
+-          *ordinal, before_mutation.generation, extension_id_,
+-          /*private_mode=*/false, ExtensionAgentGrant::kReadOnly);
+-  if (read_only_result != ExtensionPolicyMutationResult::kApplied) {
+-    Fail(stage_, "policy_read_only_mutation_denied");
++void PrometheusExtensionSmokeController::OpenControlPanel() {
++  NavigateParams params(profile_.get(),
++                        GURL(chrome::kChromeUIPrometheusControlPanelURL),
++                        ui::PAGE_TRANSITION_TYPED);
++  params.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
++  params.browser = browser_.get();
++  Navigate(&params);
++  content::WebContents* contents = params.navigated_or_inserted_contents;
++  if (!contents) {
++    Fail(stage_, "control_panel_open_failed");
+     return;
+   }
+-  policy_read_only_applied_ =
+-      policy->GetEffectiveGrant(extension_id_, profile_.get(), false) ==
+-      ExtensionAgentGrant::kReadOnly;
++  browser_->ActivateContents(contents);
++  control_web_contents_ = contents->GetWeakPtr();
++  control_watcher_ = std::make_unique<TabLoadWatcher>(
++      contents,
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnControlPanelTabWatcherFired,
++          weak_ptr_factory_.GetWeakPtr()));
++}
+ 
+-  const ExtensionPolicySnapshot after_read_only = policy->GetSnapshot();
+-  const ExtensionPolicyMutationResult interact_result =
+-      policy->SetRequestedGrantForExtension(*ordinal,
+-                                            after_read_only.generation,
+-                                            extension_id_, false,
+-                                            ExtensionAgentGrant::kInteract);
+-  if (interact_result != ExtensionPolicyMutationResult::kApplied) {
+-    Fail(stage_, "policy_interact_mutation_denied");
++void PrometheusExtensionSmokeController::OnControlPanelTabWatcherFired() {
++  control_watcher_.reset();
++  PollControlPanelReady(base::TimeTicks::Now() + kControlPanelReadyTimeout);
++}
++
++void PrometheusExtensionSmokeController::PollControlPanelReady(
++    base::TimeTicks deadline) {
++  if (!policy_ordinal_) {
++    Fail(stage_, "policy_row_lost");
+     return;
+   }
+-  policy_interact_applied_ =
+-      policy->GetEffectiveGrant(extension_id_, profile_.get(), false) ==
+-      ExtensionAgentGrant::kInteract;
++  ExecuteInControl(
++      ControlPanelReadyProbeScript(*policy_ordinal_),
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnControlPanelReadyPolled,
++          weak_ptr_factory_.GetWeakPtr(), deadline));
++}
+ 
+-  if (!policy_default_blocked_ || !policy_read_only_applied_ ||
+-      !policy_interact_applied_) {
+-    Fail(stage_, "policy_matrix_incomplete");
++void PrometheusExtensionSmokeController::OnControlPanelReadyPolled(
++    base::TimeTicks deadline,
++    base::Value result) {
++  if (stage_ != PrometheusExtensionSmokeStage::kEnabled) {
++    return;
++  }
++  if (ResultValueOrEmpty(result) == "ready") {
++    ExecuteInControl(
++        ControlPanelGrantClickScript(*policy_ordinal_, "read_only"),
++        base::BindOnce(
++            &PrometheusExtensionSmokeController::OnReadOnlyGrantClickIssued,
++            weak_ptr_factory_.GetWeakPtr()));
++    return;
++  }
++  if (base::TimeTicks::Now() >= deadline) {
++    Fail(stage_, "control_panel_policy_row_timeout:" +
++                     ResultValueOrEmpty(result));
++    return;
++  }
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::PollControlPanelReady,
++          weak_ptr_factory_.GetWeakPtr(), deadline),
++      kPollInterval);
++}
++
++void PrometheusExtensionSmokeController::OnReadOnlyGrantClickIssued(
++    base::Value result) {
++  const std::string status = ResultValueOrEmpty(result);
++  if (status != "clicked" && status != "already_checked") {
++    Fail(stage_, "control_panel_read_only_click_failed:" + status);
++    return;
++  }
++  PollReadOnlyGrantApplied(base::TimeTicks::Now() + kPolicyMutationTimeout);
++}
++
++void PrometheusExtensionSmokeController::PollReadOnlyGrantApplied(
++    base::TimeTicks deadline) {
++  PrometheusExtensionPolicyService* const policy =
++      PrometheusExtensionPolicyServiceFactory::GetForProfile(profile_);
++  if (policy && policy->GetEffectiveGrant(extension_id_, profile_, false) ==
++                    ExtensionAgentGrant::kReadOnly) {
++    policy_read_only_applied_ = true;
++    ClickInteractGrant(base::TimeTicks::Now() + kPolicyMutationTimeout);
++    return;
++  }
++  if (base::TimeTicks::Now() >= deadline) {
++    Fail(stage_, "control_panel_read_only_timeout");
++    return;
++  }
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::PollReadOnlyGrantApplied,
++          weak_ptr_factory_.GetWeakPtr(), deadline),
++      kPollInterval);
++}
++
++void PrometheusExtensionSmokeController::ClickInteractGrant(
++    base::TimeTicks deadline) {
++  if (!policy_ordinal_) {
++    Fail(stage_, "policy_row_lost");
++    return;
++  }
++  ExecuteInControl(
++      ControlPanelGrantClickScript(*policy_ordinal_, "interact"),
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnInteractGrantClickIssued,
++          weak_ptr_factory_.GetWeakPtr(), deadline));
++}
++
++void PrometheusExtensionSmokeController::OnInteractGrantClickIssued(
++    base::TimeTicks deadline,
++    base::Value result) {
++  const std::string status = ResultValueOrEmpty(result);
++  if (status == "clicked") {
++    PollInteractConfirmation(base::TimeTicks::Now() +
++                             kInteractConfirmationTimeout);
++    return;
++  }
++  if (status == "already_checked") {
++    PollInteractGrantApplied(base::TimeTicks::Now() + kPolicyMutationTimeout);
++    return;
++  }
++  if (base::TimeTicks::Now() >= deadline) {
++    Fail(stage_, "control_panel_interact_click_failed:" + status);
++    return;
++  }
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&PrometheusExtensionSmokeController::ClickInteractGrant,
++                     weak_ptr_factory_.GetWeakPtr(), deadline),
++      kPollInterval);
++}
++
++void PrometheusExtensionSmokeController::PollInteractConfirmation(
++    base::TimeTicks deadline) {
++  views::Widget* const widget = PrometheusRuntimeDialogWidgetForTesting();
++  if (widget && widget->IsVisible() &&
++      PrometheusRuntimeDialogKindForTesting() ==
++          PrometheusRuntimeDialogKind::kExtensionInteractConfirmation &&
++      PrometheusRuntimeDialogBrowserForTesting() == browser_) {
++    views::DialogDelegate* const dialog =
++        widget->widget_delegate()->AsDialogDelegate();
++    const std::u16string id_suffix = base::UTF8ToUTF16(
++        extension_id_.substr(extension_id_.size() -
++                             kExtensionPolicyIdSuffixBytes));
++    if (!dialog ||
++        dialog->GetWindowTitle().find(id_suffix) == std::u16string::npos) {
++      Fail(stage_, "interact_confirmation_identity_mismatch");
++      return;
++    }
++    dialog->AcceptDialog();
++    PollInteractGrantApplied(base::TimeTicks::Now() + kPolicyMutationTimeout);
+     return;
+   }
++  if (base::TimeTicks::Now() >= deadline) {
++    Fail(stage_, "interact_confirmation_timeout");
++    return;
++  }
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::PollInteractConfirmation,
++          weak_ptr_factory_.GetWeakPtr(), deadline),
++      kPollInterval);
++}
+ 
+-  stage_ = PrometheusExtensionSmokeStage::kPolicyExercised;
+-  OpenOptionsTab();
++void PrometheusExtensionSmokeController::PollInteractGrantApplied(
++    base::TimeTicks deadline) {
++  PrometheusExtensionPolicyService* const policy =
++      PrometheusExtensionPolicyServiceFactory::GetForProfile(profile_);
++  if (policy && policy->GetEffectiveGrant(extension_id_, profile_, false) ==
++                    ExtensionAgentGrant::kInteract) {
++    policy_interact_applied_ = true;
++    stage_ = PrometheusExtensionSmokeStage::kPolicyExercised;
++    OpenOptionsTab();
++    return;
++  }
++  if (base::TimeTicks::Now() >= deadline) {
++    Fail(stage_, "control_panel_interact_timeout");
++    return;
++  }
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::PollInteractGrantApplied,
++          weak_ptr_factory_.GetWeakPtr(), deadline),
++      kPollInterval);
+ }
+ 
+ void PrometheusExtensionSmokeController::OpenOptionsTab() {
+@@ -1385,12 +1609,12 @@ void PrometheusExtensionSmokeController::OpenOptionsTab() {
+ 
+ void PrometheusExtensionSmokeController::OnOptionsTabWatcherFired() {
+   options_watcher_.reset();
+-  PollOptionsRoutingAndBackgroundDenial(base::TimeTicks::Now() +
+-                                        kOptionsVisibleTimeout);
++  PollOptionsReadyForAgentProbe(base::TimeTicks::Now() +
++                               kOptionsVisibleTimeout);
+ }
+ 
+ void PrometheusExtensionSmokeController::
+-    PollOptionsRoutingAndBackgroundDenial(base::TimeTicks deadline) {
++    PollOptionsReadyForAgentProbe(base::TimeTicks deadline) {
+   if (stage_ != PrometheusExtensionSmokeStage::kPolicyExercised) {
+     return;
+   }
+@@ -1411,22 +1635,278 @@ void PrometheusExtensionSmokeController::
+     base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+         FROM_HERE,
+         base::BindOnce(&PrometheusExtensionSmokeController::
+-                           PollOptionsRoutingAndBackgroundDenial,
++                           PollOptionsReadyForAgentProbe,
+                        weak_ptr_factory_.GetWeakPtr(), deadline),
+         kPollInterval);
+     return;
+   }
+-  // Selected-tab ownership is the routing fact under test. Browser-test
+-  // windows may be OS-hidden even though their selected WebContents is the
+-  // foreground surface; the packaged-app smoke separately proves an actually
+-  // visible native window.
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::GetFromContents(options_contents);
++  if (!tab || tab->GetHandle().raw_value() <= 0) {
++    Fail(stage_, "options_stable_tab_unavailable");
++    return;
++  }
++  options_tab_id_ = tab->GetHandle().raw_value();
++  CreateAuthenticatedAgentSession();
++}
++
++void PrometheusExtensionSmokeController::CreateAuthenticatedAgentSession() {
++  base::DictValue request;
++  request.Set("display_label", "Extension ecosystem packaged smoke");
++  std::string body;
++  if (!base::JSONWriter::Write(request, &body)) {
++    Fail(stage_, "gateway_session_request_serialization_failed");
++    return;
++  }
++  SendAuthenticatedGatewayRequest(
++      "/v1/session/create", std::move(body),
++      base::BindOnce(&PrometheusExtensionSmokeController::
++                         OnAuthenticatedAgentSessionCreated,
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++void PrometheusExtensionSmokeController::OnAuthenticatedAgentSessionCreated(
++    int status,
++    std::string body) {
++  std::optional<base::DictValue> response = ParseGatewayJson(status, body);
++  const std::string* const session_id =
++      response ? response->FindString("session_id") : nullptr;
++  if (!response || !response->FindBool("ok").value_or(false) || !session_id ||
++      session_id->empty()) {
++    Fail(stage_, "gateway_session_create_failed");
++    return;
++  }
++  gateway_session_id_ = *session_id;
++  IssueAuthenticatedOptionsRead();
++}
++
++void PrometheusExtensionSmokeController::IssueAuthenticatedOptionsRead() {
++  base::DictValue target;
++  target.Set("tab_id", options_tab_id_);
++  target.Set("window_session_id", browser_->session_id().id());
++  base::DictValue params;
++  params.Set("max_chars", 4096);
++  base::DictValue request;
++  request.Set("route", "read_page");
++  request.Set("session_id", gateway_session_id_);
++  request.Set("target", std::move(target));
++  request.Set("params", std::move(params));
++  std::string body;
++  if (!base::JSONWriter::Write(request, &body)) {
++    Fail(stage_, "gateway_options_read_serialization_failed");
++    return;
++  }
++  SendAuthenticatedGatewayRequest(
++      "/v1/agent/command", std::move(body),
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnAuthenticatedOptionsRead,
++          weak_ptr_factory_.GetWeakPtr()));
++}
++
++void PrometheusExtensionSmokeController::OnAuthenticatedOptionsRead(
++    int status,
++    std::string body) {
++  std::optional<base::DictValue> response = ParseGatewayJson(status, body);
++  const base::DictValue* const page = response ? response->FindDict("page")
++                                               : nullptr;
++  const std::string* const visible_text =
++      page ? page->FindString("visible_text") : nullptr;
++  if (!response || !response->FindBool("ok").value_or(false) ||
++      !visible_text ||
++      visible_text->find("Refresh local state") == std::string::npos) {
++    Fail(stage_, "authenticated_options_read_failed");
++    return;
++  }
++
++  IssueAuthenticatedOptionsSnapshot();
++}
++
++void PrometheusExtensionSmokeController::IssueAuthenticatedOptionsSnapshot() {
++  base::DictValue target;
++  target.Set("tab_id", options_tab_id_);
++  target.Set("window_session_id", browser_->session_id().id());
++  base::DictValue params;
++  params.Set("max_chars", 4096);
++  params.Set("max_nodes", 64);
++  base::DictValue request;
++  request.Set("route", "get_dom_snapshot");
++  request.Set("session_id", gateway_session_id_);
++  request.Set("target", std::move(target));
++  request.Set("params", std::move(params));
++  std::string body;
++  if (!base::JSONWriter::Write(request, &body)) {
++    Fail(stage_, "gateway_options_snapshot_serialization_failed");
++    return;
++  }
++  SendAuthenticatedGatewayRequest(
++      "/v1/agent/command", std::move(body),
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnAuthenticatedOptionsSnapshot,
++          weak_ptr_factory_.GetWeakPtr()));
++}
++
++void PrometheusExtensionSmokeController::OnAuthenticatedOptionsSnapshot(
++    int status,
++    std::string body) {
++  std::optional<base::DictValue> response = ParseGatewayJson(status, body);
++  const base::DictValue* const page = response ? response->FindDict("page")
++                                               : nullptr;
++  const std::string* const snapshot_json =
++      page ? page->FindString("dom_snapshot_json") : nullptr;
++  if (!response || !response->FindBool("ok").value_or(false) || !page ||
++      !snapshot_json || snapshot_json->empty()) {
++    Fail(stage_, "authenticated_options_snapshot_failed");
++    return;
++  }
++
++  std::optional<base::Value> snapshot =
++      base::JSONReader::Read(*snapshot_json, base::JSON_PARSE_RFC);
++  const base::ListValue* const nodes =
++      snapshot && snapshot->is_list() ? &snapshot->GetList() : nullptr;
++  const std::string* action_ref = nullptr;
++  size_t action_ref_count = 0;
++  if (nodes) {
++    for (const base::Value& node_value : *nodes) {
++      const base::DictValue* const node = node_value.GetIfDict();
++      const std::string* const tag = node ? node->FindString("tag") : nullptr;
++      const std::string* const name = node ? node->FindString("name") : nullptr;
++      const std::string* const input_type =
++          node ? node->FindString("input_type") : nullptr;
++      const std::string* const ref = node ? node->FindString("ref") : nullptr;
++      if (tag && *tag == "form_control" && name &&
++          *name == "prometheus-fixture-refresh" && input_type &&
++          *input_type == "button_button" && ref && !ref->empty() &&
++          ref->size() <= 4096 && node->FindBool("clickable").value_or(false) &&
++          !node->FindBool("disabled").value_or(false)) {
++        action_ref = ref;
++        ++action_ref_count;
++      }
++    }
++  }
++  if (action_ref_count != 1u || !action_ref) {
++    Fail(stage_, "authenticated_options_action_ref_not_unique");
++    return;
++  }
++  options_action_element_ref_ = *action_ref;
++  IssueAuthenticatedOptionsAction();
++}
++
++void PrometheusExtensionSmokeController::IssueAuthenticatedOptionsAction() {
++  base::DictValue target;
++  target.Set("tab_id", options_tab_id_);
++  target.Set("window_session_id", browser_->session_id().id());
++  base::DictValue element;
++  element.Set("element_ref", options_action_element_ref_);
++  base::DictValue params;
++  params.Set("element", std::move(element));
++  params.Set("verify_mutation", true);
++  base::DictValue request;
++  request.Set("route", "click");
++  request.Set("session_id", gateway_session_id_);
++  request.Set("target", std::move(target));
++  request.Set("params", std::move(params));
++  std::string body;
++  if (!base::JSONWriter::Write(request, &body)) {
++    Fail(stage_, "gateway_options_action_serialization_failed");
++    return;
++  }
++  SendAuthenticatedGatewayRequest(
++      "/v1/agent/command", std::move(body),
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnAuthenticatedOptionsAction,
++          weak_ptr_factory_.GetWeakPtr()));
++}
++
++void PrometheusExtensionSmokeController::OnAuthenticatedOptionsAction(
++    int status,
++    std::string body) {
++  std::optional<base::DictValue> response = ParseGatewayJson(status, body);
++  const base::DictValue* const page = response ? response->FindDict("page")
++                                               : nullptr;
++  const bool accepted = response && response->FindBool("ok").value_or(false);
++  const bool verified =
++      page && page->FindBool("verification_succeeded").value_or(false);
++  if (!response || !accepted || !page || !verified) {
++    std::string error_code = "none";
++    const std::string* const candidate_error_code =
++        response ? response->FindString("error_code") : nullptr;
++    if (candidate_error_code && !candidate_error_code->empty() &&
++        candidate_error_code->size() <= 64 &&
++        std::ranges::all_of(*candidate_error_code, [](char character) {
++          return (character >= 'A' && character <= 'Z') || character == '_';
++        })) {
++      error_code = *candidate_error_code;
++    }
++    Fail(stage_, base::StrCat(
++                     {"authenticated_options_action_failed:http_",
++                      base::NumberToString(status), ":accepted_",
++                      accepted ? "true" : "false", ":page_",
++                      page ? "true" : "false", ":verified_",
++                      verified ? "true" : "false", ":code_", error_code}));
++    return;
++  }
+   options_routing_visible_ = true;
+-  // This fixture's background execution is a Manifest V3 service worker,
+-  // which has no content::WebContents/tabs::TabInterface at all -- there is
+-  // structurally no anchor through which any Agent surface route could ever
+-  // reach it. Background denial therefore holds by construction rather than
+-  // by a runtime probe against a surface that cannot exist.
+-  background_denied_ = true;
++  OpenHiddenTargetProbe();
++}
++
++void PrometheusExtensionSmokeController::OpenHiddenTargetProbe() {
++  NavigateParams params(profile_.get(), GURL("about:blank"),
++                        ui::PAGE_TRANSITION_TYPED);
++  params.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
++  params.browser = browser_.get();
++  Navigate(&params);
++  content::WebContents* const contents = params.navigated_or_inserted_contents;
++  if (!contents) {
++    Fail(stage_, "hidden_target_probe_tab_open_failed");
++    return;
++  }
++  browser_->ActivateContents(contents);
++  hidden_probe_web_contents_ = contents->GetWeakPtr();
++  hidden_probe_watcher_ = std::make_unique<TabLoadWatcher>(
++      contents,
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnHiddenTargetTabWatcherFired,
++          weak_ptr_factory_.GetWeakPtr()));
++}
++
++void PrometheusExtensionSmokeController::OnHiddenTargetTabWatcherFired() {
++  hidden_probe_watcher_.reset();
++  IssueAuthenticatedHiddenTargetRead();
++}
++
++void PrometheusExtensionSmokeController::
++    IssueAuthenticatedHiddenTargetRead() {
++  base::DictValue target;
++  target.Set("tab_id", options_tab_id_);
++  target.Set("window_session_id", browser_->session_id().id());
++  base::DictValue request;
++  request.Set("route", "read_page");
++  request.Set("session_id", gateway_session_id_);
++  request.Set("target", std::move(target));
++  std::string body;
++  if (!base::JSONWriter::Write(request, &body)) {
++    Fail(stage_, "gateway_hidden_read_serialization_failed");
++    return;
++  }
++  SendAuthenticatedGatewayRequest(
++      "/v1/agent/command", std::move(body),
++      base::BindOnce(&PrometheusExtensionSmokeController::
++                         OnAuthenticatedHiddenTargetRead,
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++void PrometheusExtensionSmokeController::OnAuthenticatedHiddenTargetRead(
++    int status,
++    std::string body) {
++  std::optional<base::DictValue> response = ParseGatewayJson(status, body);
++  const std::string* const error_code =
++      response ? response->FindString("error_code") : nullptr;
++  if (!response || response->FindBool("ok").value_or(true) || !error_code ||
++      *error_code != "INVALID_TARGET") {
++    Fail(stage_, "authenticated_hidden_target_not_denied");
++    return;
++  }
++  hidden_target_denied_ = true;
+   stage_ = PrometheusExtensionSmokeStage::kOptionsRoutingChecked;
+   ClickRemove();
+ }
+@@ -1664,6 +2144,9 @@ void PrometheusExtensionSmokeController::Fail(
+   if (outcome_ != PrometheusExtensionSmokeOutcome::kRunning) {
+     return;
+   }
++  LOG(ERROR) << "prometheus extension smoke failed at "
++             << PrometheusExtensionSmokeStageToString(stage_reached) << ": "
++             << reason;
+   stage_ = stage_reached;
+   outcome_ = PrometheusExtensionSmokeOutcome::kFailed;
+   pending_transition_ = PrometheusExtensionSmokePendingTransition::kNone;
+@@ -1692,7 +2175,7 @@ void PrometheusExtensionSmokeController::WriteResult(
+   record.Set("policy_read_only_applied", policy_read_only_applied_);
+   record.Set("policy_interact_applied", policy_interact_applied_);
+   record.Set("options_routing_visible", options_routing_visible_);
+-  record.Set("background_denied", background_denied_);
++  record.Set("hidden_target_denied", hidden_target_denied_);
+ 
+   std::string json;
+   if (!base::JSONWriter::Write(record, &json)) {
+@@ -1708,6 +2191,11 @@ content::WebContents* PrometheusExtensionSmokeController::ManagerWebContents()
+   return manager_web_contents_.get();
+ }
+ 
++content::WebContents* PrometheusExtensionSmokeController::ControlWebContents()
++    const {
++  return control_web_contents_.get();
++}
++
+ content::WebContents* PrometheusExtensionSmokeController::OptionsWebContents()
+     const {
+   return options_web_contents_.get();
+@@ -1725,4 +2213,94 @@ void PrometheusExtensionSmokeController::ExecuteInManager(
+                                                      std::move(callback));
+ }
+ 
++void PrometheusExtensionSmokeController::ExecuteInControl(
++    const std::string& script,
++    base::OnceCallback<void(base::Value)> callback) {
++  content::WebContents* const contents = ControlWebContents();
++  if (!contents || !contents->GetPrimaryMainFrame()) {
++    std::move(callback).Run(base::Value());
++    return;
++  }
++  contents->GetPrimaryMainFrame()->ExecuteJavaScript(base::UTF8ToUTF16(script),
++                                                     std::move(callback));
++}
++
++void PrometheusExtensionSmokeController::SendAuthenticatedGatewayRequest(
++    std::string path,
++    std::string body,
++    GatewayResponseCallback callback) {
++  if (gateway_loader_ || !gateway_ || !gateway_->started_ ||
++      gateway_->endpoint_.port() <= 0 || gateway_->bearer_.empty() ||
++      !profile_) {
++    std::move(callback).Run(0, std::string());
++    return;
++  }
++
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = GURL(base::StrCat(
++      {"http://127.0.0.1:", base::NumberToString(gateway_->endpoint_.port()),
++       path}));
++  request->method = "POST";
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  request->headers.SetHeader(
++      net::HttpRequestHeaders::kAuthorization,
++      base::StrCat({"Bearer ", gateway_->bearer_}));
++
++  static constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++      net::DefineNetworkTrafficAnnotation(
++          "prometheus_extension_packaged_smoke_gateway",
++          R"(
++            semantics {
++              sender: "Prometheus extension packaged smoke"
++              description:
++                "A runtime-test-only lifecycle smoke sends bounded Agent "
++                "commands to the browser's authenticated loopback gateway."
++              trigger:
++                "The explicitly enabled packaged extension ecosystem smoke "
++                "reaches its policy and options validation stages."
++              data:
++                "A browser-issued opaque session identifier, closed route "
++                "names, stable local tab identifiers, and a fixed fixture "
++                "input value."
++              destination: LOCAL
++              user_data {
++                type: NONE
++              }
++              last_reviewed: "2026-08-31"
++            }
++            policy {
++              cookies_allowed: NO
++              setting:
++                "This request only exists in an explicit non-official, "
++                "disposable-profile runtime test mode."
++              policy_exception_justification:
++                "The destination is the same browser process's authenticated "
++                "loopback-only test gateway."
++            })");
++  gateway_loader_ =
++      network::SimpleURLLoader::Create(std::move(request), kTrafficAnnotation);
++  gateway_loader_->AttachStringForUpload(std::move(body), "application/json");
++  gateway_loader_->DownloadToString(
++      profile_->GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess()
++          .get(),
++      base::BindOnce(
++          &PrometheusExtensionSmokeController::OnAuthenticatedGatewayResponse,
++          weak_ptr_factory_.GetWeakPtr(), std::move(callback)),
++      kMaxGatewaySmokeResponseBytes);
++}
++
++void PrometheusExtensionSmokeController::OnAuthenticatedGatewayResponse(
++    GatewayResponseCallback callback,
++    std::optional<std::string> body) {
++  int status = 0;
++  if (gateway_loader_ && gateway_loader_->ResponseInfo() &&
++      gateway_loader_->ResponseInfo()->headers) {
++    status = gateway_loader_->ResponseInfo()->headers->response_code();
++  }
++  gateway_loader_.reset();
++  std::move(callback).Run(status,
++                          body.has_value() ? std::move(*body) : std::string());
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_controller.h b/chrome/browser/prometheus/prometheus_extension_smoke_controller.h
+index 725a8ea6fe..31b7eb70e6 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_controller.h
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_controller.h
+@@ -26,6 +26,10 @@
+ class Browser;
+ class Profile;
+ 
++namespace network {
++class SimpleURLLoader;
++}  // namespace network
++
+ namespace content {
+ class BrowserContext;
+ class WebContents;
+@@ -38,6 +42,8 @@ class ExtensionRegistry;
+ 
+ namespace prometheus {
+ 
++class PrometheusAgentGateway;
++
+ // Ordered stages of the one-shot built-app extension lifecycle smoke. Each
+ // value names the step whose completion advances the controller; the result
+ // record's "stage" field is always the last stage the controller reached.
+@@ -109,7 +115,8 @@ class PrometheusExtensionSmokeController
+   static std::unique_ptr<PrometheusExtensionSmokeController> Create(
+       std::unique_ptr<PrometheusExtensionSmokeBootstrap> bootstrap,
+       Profile* profile,
+-      Browser* browser);
++      Browser* browser,
++      PrometheusAgentGateway* gateway);
+ 
+   // Idempotent; safe to call multiple times and from the destructor. Removes
+   // any installed chooser factory, stops observing the registry, and writes
+@@ -143,7 +150,8 @@ class PrometheusExtensionSmokeController
+   PrometheusExtensionSmokeController(
+       std::unique_ptr<PrometheusExtensionSmokeBootstrap> bootstrap,
+       Profile* profile,
+-      Browser* browser);
++      Browser* browser,
++      PrometheusAgentGateway* gateway);
+ 
+   void Start();
+   void OpenManagerTab();
+@@ -172,9 +180,33 @@ class PrometheusExtensionSmokeController
+   void OnEnableClickIssued(base::TimeTicks deadline, base::Value result);
+   void PollExtensionReady(base::TimeTicks deadline);
+   void ExercisePolicyGrants();
++  void OpenControlPanel();
++  void OnControlPanelTabWatcherFired();
++  void PollControlPanelReady(base::TimeTicks deadline);
++  void OnControlPanelReadyPolled(base::TimeTicks deadline,
++                                 base::Value result);
++  void OnReadOnlyGrantClickIssued(base::Value result);
++  void PollReadOnlyGrantApplied(base::TimeTicks deadline);
++  void ClickInteractGrant(base::TimeTicks deadline);
++  void OnInteractGrantClickIssued(base::TimeTicks deadline,
++                                  base::Value result);
++  void PollInteractConfirmation(base::TimeTicks deadline);
++  void PollInteractGrantApplied(base::TimeTicks deadline);
+   void OpenOptionsTab();
+   void OnOptionsTabWatcherFired();
+-  void PollOptionsRoutingAndBackgroundDenial(base::TimeTicks deadline);
++  void PollOptionsReadyForAgentProbe(base::TimeTicks deadline);
++  void CreateAuthenticatedAgentSession();
++  void OnAuthenticatedAgentSessionCreated(int status, std::string body);
++  void IssueAuthenticatedOptionsRead();
++  void OnAuthenticatedOptionsRead(int status, std::string body);
++  void IssueAuthenticatedOptionsSnapshot();
++  void OnAuthenticatedOptionsSnapshot(int status, std::string body);
++  void IssueAuthenticatedOptionsAction();
++  void OnAuthenticatedOptionsAction(int status, std::string body);
++  void OpenHiddenTargetProbe();
++  void OnHiddenTargetTabWatcherFired();
++  void IssueAuthenticatedHiddenTargetRead();
++  void OnAuthenticatedHiddenTargetRead(int status, std::string body);
+   void ClickRemove();
+   void ResolveRemoveButtonPoint(base::TimeTicks deadline);
+   void OnRemoveButtonPointResolved(base::TimeTicks deadline,
+@@ -189,17 +221,32 @@ class PrometheusExtensionSmokeController
+   void WriteResult(PrometheusExtensionSmokeOutcome outcome,
+                    std::string reason);
+   content::WebContents* ManagerWebContents() const;
++  content::WebContents* ControlWebContents() const;
+   content::WebContents* OptionsWebContents() const;
+   void ExecuteInManager(const std::string& script,
+                        base::OnceCallback<void(base::Value)> callback);
++  void ExecuteInControl(const std::string& script,
++                        base::OnceCallback<void(base::Value)> callback);
++  using GatewayResponseCallback = base::OnceCallback<void(int, std::string)>;
++  void SendAuthenticatedGatewayRequest(std::string path,
++                                       std::string body,
++                                       GatewayResponseCallback callback);
++  void OnAuthenticatedGatewayResponse(GatewayResponseCallback callback,
++                                      std::optional<std::string> body);
+ 
+   std::unique_ptr<PrometheusExtensionSmokeBootstrap> bootstrap_;
+   raw_ptr<Profile> profile_;
+   raw_ptr<Browser> browser_;
++  raw_ptr<PrometheusAgentGateway> gateway_;
+   base::WeakPtr<content::WebContents> manager_web_contents_;
++  base::WeakPtr<content::WebContents> control_web_contents_;
+   base::WeakPtr<content::WebContents> options_web_contents_;
++  base::WeakPtr<content::WebContents> hidden_probe_web_contents_;
+   std::unique_ptr<TabLoadWatcher> manager_watcher_;
++  std::unique_ptr<TabLoadWatcher> control_watcher_;
+   std::unique_ptr<TabLoadWatcher> options_watcher_;
++  std::unique_ptr<TabLoadWatcher> hidden_probe_watcher_;
++  std::unique_ptr<network::SimpleURLLoader> gateway_loader_;
+   base::ScopedObservation<extensions::ExtensionRegistry,
+                           extensions::ExtensionRegistryObserver>
+       registry_observation_{this};
+@@ -225,7 +272,11 @@ class PrometheusExtensionSmokeController
+   bool policy_read_only_applied_ = false;
+   bool policy_interact_applied_ = false;
+   bool options_routing_visible_ = false;
+-  bool background_denied_ = false;
++  bool hidden_target_denied_ = false;
++  std::optional<size_t> policy_ordinal_;
++  std::string gateway_session_id_;
++  std::string options_action_element_ref_;
++  int32_t options_tab_id_ = 0;
+   bool shutdown_ = false;
+   bool result_written_ = false;
+ 
+diff --git a/chrome/browser/resources/prometheus/prometheus_webui.js b/chrome/browser/resources/prometheus/prometheus_webui.js
+index bd3dc98620..e26e4a65ac 100644
+--- a/chrome/browser/resources/prometheus/prometheus_webui.js
++++ b/chrome/browser/resources/prometheus/prometheus_webui.js
+@@ -1616,7 +1616,13 @@ function controlExtensionSourceLabel(value) {
+ }
+ 
+ function controlExtensionGrant(value) {
+-  return Object.hasOwn(controlExtensionGrantCopy, value) ? value : 'blocked';
++  const normalized = {
++    'Blocked': 'blocked',
++    'Read only': 'read_only',
++    'Interact': 'interact',
++  }[value] || value;
++  return Object.hasOwn(controlExtensionGrantCopy, normalized) ?
++      normalized : 'blocked';
+ }
+ 
+ function controlExtensionGrantRank(value) {
+diff --git a/chrome/test/data/prometheus/extensions/developer_workflow/options.html b/chrome/test/data/prometheus/extensions/developer_workflow/options.html
+index 988d56fa60..db6d7b85c2 100644
+--- a/chrome/test/data/prometheus/extensions/developer_workflow/options.html
++++ b/chrome/test/data/prometheus/extensions/developer_workflow/options.html
+@@ -5,7 +5,8 @@
+     <title>Prometheus developer workflow options</title>
+   </head>
+   <body>
+-    <button id="fixture-refresh" type="button">Refresh local state</button>
++    <button id="fixture-refresh" type="button"
++            aria-label="prometheus-fixture-refresh">Refresh local state</button>
+     <output id="fixture-refresh-status">idle</output>
+     <script src="options.js"></script>
+   </body>
+-- 
+2.54.0 (Apple Git-157)
+

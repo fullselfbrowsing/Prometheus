@@ -1,0 +1,294 @@
+From e6fe20f150c1e3013c6abba16f9fd7389444ed62 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:48:37 -0500
+Subject: [PATCH 15/38] test(18-05): add failing snapshot route browser tests
+
+- require form-control and compact snapshot payloads
+- prove document refs change after actual DOM replacement
+- assert snapshot audit metadata stays content-free
+---
+ .../prometheus_page_adapter_browsertest.cc    | 178 ++++++++++++++++++
+ .../prometheus/page_adapter/dynamic_dom.html  |  11 +-
+ .../data/prometheus/page_adapter/forms.html   |  12 +-
+ 3 files changed, 193 insertions(+), 8 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index 8d1a5749d9..f43e11d381 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -6,8 +6,10 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/json/json_reader.h"
+ #include "base/test/test_future.h"
+ #include "base/time/time.h"
++#include "base/values.h"
+ #include "chrome/browser/prometheus/prometheus_agent_service.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
+ #include "chrome/browser/ui/browser.h"
+@@ -21,6 +23,27 @@
+ 
+ namespace prometheus {
+ 
++namespace {
++
++const base::DictValue* FindSnapshotNode(const base::ListValue& nodes,
++                                        std::string_view marker) {
++  for (const base::Value& node : nodes) {
++    if (!node.is_dict()) {
++      continue;
++    }
++    const base::DictValue& dict = node.GetDict();
++    const std::string* name = dict.FindString("name");
++    const std::string* selector_hint = dict.FindString("selector_hint");
++    if ((name && name->find(marker) != std::string::npos) ||
++        (selector_hint && selector_hint->find(marker) != std::string::npos)) {
++      return &dict;
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
++
+ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+  public:
+   TabListInterface* tab_list() { return TabListInterface::From(browser()); }
+@@ -64,6 +87,37 @@ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+                                           std::string(file));
+   }
+ 
++  tabs::TabInterface* OpenFixture(std::string_view file,
++                                  std::string_view session_id) {
++    const GURL url = FixtureUrl(file);
++    content::TestNavigationObserver observer(url);
++    observer.StartWatchingNewWebContents();
++    AgentRouteRequest open_request =
++        Request(AgentRouteName::kOpenTab, session_id);
++    open_request.url = url;
++    AgentRouteResult open_result = Execute(open_request);
++    EXPECT_TRUE(open_result.ok) << open_result.message;
++    if (!open_result.ok) {
++      return nullptr;
++    }
++    observer.Wait();
++    return open_result.target.tab_handle.Get();
++  }
++
++  void ExpectLastAuditState(AgentRouteName route_name,
++                            std::string_view changed_state,
++                            std::string_view forbidden_content) {
++    const std::vector<AgentRouteAuditRecord> records =
++        service().audit_log_for_testing().GetRecentRecordsForTesting();
++    ASSERT_FALSE(records.empty());
++    const AgentRouteAuditRecord& audit = records.back();
++    EXPECT_EQ(route_name, audit.route_name);
++    ASSERT_EQ(1u, audit.changed_state.size());
++    EXPECT_EQ(changed_state, audit.changed_state[0]);
++    EXPECT_EQ(std::string::npos,
++              audit.changed_state[0].find(forbidden_content));
++  }
++
+  protected:
+   AgentSessionRegistry registry_{4, base::Minutes(5)};
+   PrometheusAgentService service_{&registry_};
+@@ -228,4 +282,128 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+   EXPECT_TRUE(audit.changed_state.empty());
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       GetDomSnapshotIncludesFormControls) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("DOM snapshot forms test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("forms.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest snapshot_request =
++      Request(AgentRouteName::kGetDomSnapshot, session_id);
++  snapshot_request.target = TargetFor(target_tab);
++  AgentRouteResult snapshot_result = Execute(snapshot_request);
++
++  ASSERT_TRUE(snapshot_result.ok) << snapshot_result.message;
++  ASSERT_TRUE(snapshot_result.page_result.has_value());
++  EXPECT_TRUE(snapshot_result.page_result->compact_snapshot_json.empty());
++  std::optional<base::ListValue> nodes = base::JSONReader::ReadList(
++      snapshot_result.page_result->dom_snapshot_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(nodes.has_value());
++
++  const base::DictValue* name_input =
++      FindSnapshotNode(*nodes, "prometheus-name-input");
++  const base::DictValue* choice = FindSnapshotNode(*nodes, "prometheus-choice");
++  const base::DictValue* submit = FindSnapshotNode(*nodes, "prometheus-submit");
++  const base::DictValue* disabled =
++      FindSnapshotNode(*nodes, "prometheus-disabled");
++  ASSERT_NE(nullptr, name_input);
++  ASSERT_NE(nullptr, choice);
++  ASSERT_NE(nullptr, submit);
++  ASSERT_NE(nullptr, disabled);
++  EXPECT_EQ("input_text", *name_input->FindString("input_type"));
++  EXPECT_FALSE(name_input->FindBool("disabled").value_or(false));
++  EXPECT_EQ("select_one", *choice->FindString("input_type"));
++  EXPECT_FALSE(choice->FindBool("disabled").value_or(false));
++  EXPECT_EQ("button_submit", *submit->FindString("input_type"));
++  EXPECT_FALSE(submit->FindBool("disabled").value_or(false));
++  EXPECT_TRUE(disabled->FindBool("disabled").value_or(false));
++  ASSERT_EQ(1u, snapshot_result.changed_state.size());
++  EXPECT_EQ("snapshot_returned", snapshot_result.changed_state[0]);
++  ExpectLastAuditState(AgentRouteName::kGetDomSnapshot, "snapshot_returned",
++                       "prometheus-name-input");
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       GetPageSnapshotIsSmallerThanDomSnapshot) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Compact snapshot forms test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("forms.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest dom_request =
++      Request(AgentRouteName::kGetDomSnapshot, session_id);
++  dom_request.target = TargetFor(target_tab);
++  AgentRouteResult dom_result = Execute(dom_request);
++  ASSERT_TRUE(dom_result.ok) << dom_result.message;
++  ASSERT_TRUE(dom_result.page_result.has_value());
++
++  AgentRouteRequest compact_request =
++      Request(AgentRouteName::kGetPageSnapshot, session_id);
++  compact_request.target = TargetFor(target_tab);
++  AgentRouteResult compact_result = Execute(compact_request);
++  ASSERT_TRUE(compact_result.ok) << compact_result.message;
++  ASSERT_TRUE(compact_result.page_result.has_value());
++  EXPECT_TRUE(compact_result.page_result->dom_snapshot_json.empty());
++
++  std::optional<base::ListValue> dom_nodes = base::JSONReader::ReadList(
++      dom_result.page_result->dom_snapshot_json, base::JSON_PARSE_RFC);
++  std::optional<base::ListValue> compact_nodes = base::JSONReader::ReadList(
++      compact_result.page_result->compact_snapshot_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(dom_nodes.has_value());
++  ASSERT_TRUE(compact_nodes.has_value());
++  EXPECT_LT(compact_nodes->size(), dom_nodes->size());
++  EXPECT_GT(compact_result.page_result->omitted_count, 0u);
++  ASSERT_EQ(1u, compact_result.changed_state.size());
++  EXPECT_EQ("compact_snapshot_returned", compact_result.changed_state[0]);
++  ExpectLastAuditState(AgentRouteName::kGetPageSnapshot,
++                       "compact_snapshot_returned", "prometheus-choice");
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       SnapshotRefsChangeAfterDomMutation) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Dynamic snapshot ref test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("dynamic_dom.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest snapshot_request =
++      Request(AgentRouteName::kGetDomSnapshot, session_id);
++  snapshot_request.target = TargetFor(target_tab);
++  AgentRouteResult before_result = Execute(snapshot_request);
++  ASSERT_TRUE(before_result.ok) << before_result.message;
++  ASSERT_TRUE(before_result.page_result.has_value());
++  std::optional<base::ListValue> before_nodes = base::JSONReader::ReadList(
++      before_result.page_result->dom_snapshot_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(before_nodes.has_value());
++  const base::DictValue* before_region =
++      FindSnapshotNode(*before_nodes, "prometheus-mutation-region");
++  ASSERT_NE(nullptr, before_region);
++  const std::string before_ref = *before_region->FindString("ref");
++
++  ASSERT_TRUE(
++      content::ExecJs(target_tab->GetContents(),
++                      "document.querySelector('#mutate-button').click()"));
++
++  AgentRouteResult after_result = Execute(snapshot_request);
++  ASSERT_TRUE(after_result.ok) << after_result.message;
++  ASSERT_TRUE(after_result.page_result.has_value());
++  std::optional<base::ListValue> after_nodes = base::JSONReader::ReadList(
++      after_result.page_result->dom_snapshot_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(after_nodes.has_value());
++  const base::DictValue* after_region =
++      FindSnapshotNode(*after_nodes, "prometheus-mutation-region");
++  ASSERT_NE(nullptr, after_region);
++  const std::string after_ref = *after_region->FindString("ref");
++
++  EXPECT_NE(before_ref, after_ref);
++  EXPECT_NE(before_result.page_result->dom_snapshot_json,
++            after_result.page_result->dom_snapshot_json);
++  ExpectLastAuditState(AgentRouteName::kGetDomSnapshot, "snapshot_returned",
++                       "mutated:1");
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/test/data/prometheus/page_adapter/dynamic_dom.html b/chrome/test/data/prometheus/page_adapter/dynamic_dom.html
+index 25b5b2eef6..a798c4e717 100644
+--- a/chrome/test/data/prometheus/page_adapter/dynamic_dom.html
++++ b/chrome/test/data/prometheus/page_adapter/dynamic_dom.html
+@@ -6,20 +6,23 @@
+   </head>
+   <body>
+     <button id="mutate-button">Mutate</button>
+-    <output id="mutation-log"></output>
++    <output id="mutation-log" tabindex="0"
++            aria-label="prometheus-mutation-region"></output>
+     <output id="repeat-count">0</output>
+     <div id="delayed-mutation-target"></div>
+     <script>
+       let repeatCount = 0;
+-      const mutationLog = document.getElementById('mutation-log');
++      let mutationLog = document.getElementById('mutation-log');
+       const repeatCountOutput = document.getElementById('repeat-count');
+ 
+       document.getElementById('mutate-button').addEventListener(
+           'click', () => {
+             repeatCount += 1;
+             repeatCountOutput.textContent = String(repeatCount);
+-            mutationLog.textContent =
+-                'mutated:' + repeatCount;
++            const replacement = mutationLog.cloneNode(false);
++            replacement.textContent = 'mutated:' + repeatCount;
++            mutationLog.replaceWith(replacement);
++            mutationLog = replacement;
+           });
+ 
+       // Delayed DOM mutation that appears after a short async delay, for
+diff --git a/chrome/test/data/prometheus/page_adapter/forms.html b/chrome/test/data/prometheus/page_adapter/forms.html
+index 883d0a080d..0ec3a01e2e 100644
+--- a/chrome/test/data/prometheus/page_adapter/forms.html
++++ b/chrome/test/data/prometheus/page_adapter/forms.html
+@@ -17,13 +17,15 @@
+   <body>
+     <form id="prometheus-form">
+       <label for="prometheus-name-input">Name</label>
+-      <input id="prometheus-name-input" type="text" name="name" value="">
++      <input id="prometheus-name-input" type="text" name="name" value=""
++             aria-label="prometheus-name-input">
+ 
+       <label for="prometheus-notes">Notes</label>
+       <textarea id="prometheus-notes" name="notes"></textarea>
+ 
+       <label for="prometheus-choice">Choice</label>
+-      <select id="prometheus-choice" name="choice">
++      <select id="prometheus-choice" name="choice"
++              aria-label="prometheus-choice">
+         <option value="one">One</option>
+         <option value="two">Two</option>
+         <option value="three">Three</option>
+@@ -32,8 +34,10 @@
+       <label for="prometheus-checkbox">Agree</label>
+       <input id="prometheus-checkbox" type="checkbox" name="agree">
+ 
+-      <button id="prometheus-submit" type="submit">Submit</button>
+-      <button id="prometheus-disabled" type="button" disabled>Disabled</button>
++      <button id="prometheus-submit" type="submit"
++              aria-label="prometheus-submit">Submit</button>
++      <button id="prometheus-disabled" type="button" disabled
++              aria-label="prometheus-disabled">Disabled</button>
+     </form>
+     <div id="prometheus-submitted-marker" style="display:none">
+       Prometheus form submitted marker
+-- 
+2.54.0 (Apple Git-157)
+

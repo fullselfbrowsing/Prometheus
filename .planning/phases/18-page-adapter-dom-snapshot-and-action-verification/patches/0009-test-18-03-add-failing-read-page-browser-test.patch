@@ -1,0 +1,81 @@
+From 1d0dd2b25c2f1c3a0f18d821a6f3329500355669 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:11:05 -0500
+Subject: [PATCH 09/38] test(18-03): add failing read page browser test
+
+- require bounded visible text in page_result
+- require deterministic truncation metadata
+- keep audit changed_state content-free
+---
+ .../prometheus_page_adapter_browsertest.cc    | 50 +++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index bd7750146a..a72662bc09 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -4,6 +4,7 @@
+ 
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ #include "base/time/time.h"
+ #include "chrome/browser/prometheus/prometheus_agent_service.h"
+@@ -108,4 +109,53 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                             " !== null"));
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ReadPageReturnsBoundedVisibleText) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Read page test");
++  ASSERT_FALSE(session_id.empty());
++
++  const GURL read_page_url = FixtureUrl("read_page.html");
++  content::TestNavigationObserver observer(read_page_url);
++  observer.StartWatchingNewWebContents();
++
++  AgentRouteRequest open_request =
++      Request(AgentRouteName::kOpenTab, session_id);
++  open_request.url = read_page_url;
++  AgentRouteResult open_result = Execute(open_request);
++  ASSERT_TRUE(open_result.ok) << open_result.message;
++  observer.Wait();
++
++  tabs::TabInterface* target_tab = open_result.target.tab_handle.Get();
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest read_request =
++      Request(AgentRouteName::kReadPage, session_id);
++  read_request.target = TargetFor(target_tab);
++  read_request.page_request.emplace().read_options.max_chars = 120;
++  AgentRouteResult read_result = Execute(read_request);
++
++  ASSERT_TRUE(read_result.ok) << read_result.message;
++  ASSERT_TRUE(read_result.page_result.has_value());
++  EXPECT_NE(std::string::npos,
++            read_result.page_result->visible_text.find(
++                "Prometheus visible text fixture"));
++  EXPECT_EQ(std::string::npos,
++            read_result.page_result->visible_text.find(
++                "hidden with display:none"));
++  EXPECT_TRUE(read_result.page_result->truncated);
++  EXPECT_GT(read_result.page_result->omitted_count, 0u);
++  ASSERT_EQ(1u, read_result.changed_state.size());
++  EXPECT_EQ("visible_text_returned", read_result.changed_state[0]);
++
++  const std::vector<AgentRouteAuditRecord> records =
++      service().audit_log_for_testing().GetRecentRecordsForTesting();
++  ASSERT_FALSE(records.empty());
++  const AgentRouteAuditRecord& audit = records.back();
++  ASSERT_EQ(1u, audit.changed_state.size());
++  EXPECT_EQ("visible_text_returned", audit.changed_state[0]);
++  EXPECT_EQ(std::string::npos,
++            audit.changed_state[0].find("Prometheus visible text fixture"));
++}
++
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

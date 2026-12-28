@@ -1,0 +1,221 @@
+From 8d8fa36b2f34cd20a569ed1890d14e9a81012835 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:53:02 -0500
+Subject: [PATCH 16/38] feat(18-05): route APC-backed page snapshots
+
+- execute full and compact snapshot routes asynchronously
+- use the live APC main-document token and valid JSON byte bounds
+- preserve typed snapshot audits without admitting content payloads
+---
+ .../prometheus/prometheus_agent_audit.cc      | 17 ++--
+ .../prometheus_agent_audit_unittest.cc        |  4 +-
+ .../prometheus/prometheus_page_adapter.cc     | 94 ++++++++++++++++++-
+ .../prometheus/prometheus_page_adapter.h      |  6 ++
+ 4 files changed, 110 insertions(+), 11 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_agent_audit.cc b/chrome/browser/prometheus/prometheus_agent_audit.cc
+index 48cc8df15a..51ac6fc65f 100644
+--- a/chrome/browser/prometheus/prometheus_agent_audit.cc
++++ b/chrome/browser/prometheus/prometheus_agent_audit.cc
+@@ -15,10 +15,11 @@ namespace prometheus {
+ namespace {
+ 
+ constexpr auto kDisallowedAuditMetadataTerms = std::to_array<std::string_view>(
+-    {"prompt", "secret", "page_text", "vault", "provider_key", "raw_url",
+-     "dom_text", "dom_snapshot", "page_snapshot", "script", "javascript",
+-     "js_snippet", "selector", "element_ref", "typed_text", "file_path",
+-     "drop_path", "page_html", "page_content", "local_path"});
++    {"prompt",        "secret",      "page_text",    "vault",
++     "provider_key",  "raw_url",     "dom_text",     "dom_snapshot",
++     "page_snapshot", "script",      "javascript",   "js_snippet",
++     "selector",      "element_ref", "typed_text",   "file_path",
++     "drop_path",     "page_html",   "page_content", "local_path"});
+ 
+ }  // namespace
+ 
+@@ -40,10 +41,10 @@ bool IsAgentRouteAuditMetadataSafe(std::string_view value) {
+ }
+ 
+ bool IsAgentRouteAuditRecordSafe(const AgentRouteAuditRecord& record) {
+-  if (!IsAgentRouteAuditMetadataSafe(
+-          AgentRouteNameToString(record.route_name))) {
+-    return false;
+-  }
++  // Route and error values are closed, browser-owned enums. In particular,
++  // route names such as get_dom_snapshot describe an operation rather than
++  // carrying DOM content, so the untrusted-content denylist applies only to
++  // free-form changed-state values.
+   if (!IsAgentRouteAuditMetadataSafe(
+           AgentErrorCodeToString(record.error_code))) {
+     return false;
+diff --git a/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc b/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
+index 822faa7317..f145b49ec0 100644
+--- a/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
+@@ -92,8 +92,8 @@ TEST_F(PrometheusAgentAuditTest, RejectsPageContentBearingChangedState) {
+ TEST_F(PrometheusAgentAuditTest, AcceptsPage18StableChangedStateRecord) {
+   AgentRouteAuditLog log(4);
+   AgentRouteAuditRecord record;
+-  record.route_name = AgentRouteName::kReadPage;
+-  record.changed_state = {"visible_text_returned", "snapshot_returned"};
++  record.route_name = AgentRouteName::kGetDomSnapshot;
++  record.changed_state = {"snapshot_returned"};
+ 
+   EXPECT_TRUE(log.Append(record));
+   EXPECT_EQ(1u, log.size());
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.cc b/chrome/browser/prometheus/prometheus_page_adapter.cc
+index ece1d99ed7..44e01a09f7 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter.cc
+@@ -11,11 +11,14 @@
+ #include "base/strings/string_util.h"
+ #include "chrome/browser/prometheus/prometheus_agent_session.h"
+ #include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "chrome/browser/prometheus/prometheus_page_snapshot.h"
+ #include "components/content_extraction/content/browser/inner_text.h"
++#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "services/network/public/mojom/web_sandbox_flags.mojom.h"
++#include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ 
+@@ -24,6 +27,9 @@ namespace prometheus {
+ namespace {
+ 
+ constexpr size_t kDefaultReadPageMaxChars = 24000;
++constexpr size_t kDefaultSnapshotMaxChars = 200000;
++constexpr size_t kDefaultDomSnapshotMaxNodes = 500;
++constexpr size_t kDefaultCompactSnapshotMaxNodes = 120;
+ 
+ AgentRouteResult UnsupportedPageRoute(AgentRouteName route_name) {
+   return AgentRouteResult::Failure(
+@@ -88,7 +94,41 @@ void PrometheusPageAdapter::Execute(const AgentRouteRequest& request,
+     }
+ 
+     case AgentRouteName::kGetDomSnapshot:
+-    case AgentRouteName::kGetPageSnapshot:
++    case AgentRouteName::kGetPageSnapshot: {
++      content::WebContents* web_contents = nullptr;
++      AgentRouteResult web_contents_result =
++          ResolveWebContents(tab, &web_contents);
++      if (!web_contents_result.ok) {
++        std::move(callback).Run(std::move(web_contents_result));
++        return;
++      }
++
++      const AgentPageRequest page_request =
++          request.page_request.value_or(AgentPageRequest());
++      content::RenderFrameHost* frame = nullptr;
++      AgentRouteResult frame_result =
++          ResolveFrame(web_contents, page_request.frame, &frame);
++      if (!frame_result.ok) {
++        std::move(callback).Run(std::move(frame_result));
++        return;
++      }
++      if (!IsNormalPageUrl(frame->GetLastCommittedURL())) {
++        std::move(callback).Run(PermissionBlocked(
++            "Page snapshots are blocked on internal or non-web URLs",
++            "Navigate the owned tab to a normal http or https page and retry"));
++        return;
++      }
++
++      optimization_guide::GetAIPageContent(
++          web_contents,
++          optimization_guide::ActionableAIPageContentOptions(
++              /*on_critical_path=*/true),
++          base::BindOnce(&PrometheusPageAdapter::OnSnapshotReady,
++                         weak_factory_.GetWeakPtr(), request.route_name,
++                         page_request, std::move(callback)));
++      return;
++    }
++
+     case AgentRouteName::kExecuteJs:
+     case AgentRouteName::kClick:
+     case AgentRouteName::kTypeText:
+@@ -261,4 +301,56 @@ void PrometheusPageAdapter::OnInnerTextReady(
+   std::move(callback).Run(std::move(result));
+ }
+ 
++void PrometheusPageAdapter::OnSnapshotReady(
++    AgentRouteName route_name,
++    AgentPageRequest page_request,
++    CompletionCallback callback,
++    optimization_guide::AIPageContentResultOrError snapshot_result) {
++  if (!snapshot_result.has_value()) {
++    std::move(callback).Run(
++        VerificationFailed("Failed to extract page content",
++                           "Reload the page and retry the snapshot route"));
++    return;
++  }
++
++  const optimization_guide::proto::AnnotatedPageContent& page_content =
++      snapshot_result.value().proto;
++  if (!page_content.has_main_frame_data() ||
++      !page_content.main_frame_data().has_document_identifier() ||
++      page_content.main_frame_data()
++          .document_identifier()
++          .serialized_token()
++          .empty()) {
++    std::move(callback).Run(VerificationFailed(
++        "Page content did not include a live document identifier",
++        "Reload the page and retry the snapshot route"));
++    return;
++  }
++
++  const bool compact = route_name == AgentRouteName::kGetPageSnapshot;
++  const size_t max_nodes = page_request.read_options.max_nodes > 0
++                               ? page_request.read_options.max_nodes
++                               : (compact ? kDefaultCompactSnapshotMaxNodes
++                                          : kDefaultDomSnapshotMaxNodes);
++  const size_t max_chars = page_request.read_options.max_chars > 0
++                               ? page_request.read_options.max_chars
++                               : kDefaultSnapshotMaxChars;
++  AgentPageResult page_result;
++  std::string snapshot_json = BuildSnapshotJson(
++      page_content,
++      page_content.main_frame_data().document_identifier().serialized_token(),
++      compact, max_nodes, max_chars, &page_result.truncated,
++      &page_result.omitted_count);
++  if (compact) {
++    page_result.compact_snapshot_json = std::move(snapshot_json);
++  } else {
++    page_result.dom_snapshot_json = std::move(snapshot_json);
++  }
++
++  AgentRouteResult result = AgentRouteResult::Success(
++      {compact ? "compact_snapshot_returned" : "snapshot_returned"});
++  result.page_result = std::move(page_result);
++  std::move(callback).Run(std::move(result));
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.h b/chrome/browser/prometheus/prometheus_page_adapter.h
+index aa773a22b1..98d41e1612 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.h
++++ b/chrome/browser/prometheus/prometheus_page_adapter.h
+@@ -12,6 +12,7 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/weak_ptr.h"
+ #include "chrome/browser/prometheus/prometheus_agent_route.h"
++#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+ 
+ class BrowserWindowInterface;
+ class GURL;
+@@ -66,6 +67,11 @@ class PrometheusPageAdapter {
+       size_t max_chars,
+       CompletionCallback callback,
+       std::unique_ptr<content_extraction::InnerTextResult> inner_text_result);
++  void OnSnapshotReady(
++      AgentRouteName route_name,
++      AgentPageRequest page_request,
++      CompletionCallback callback,
++      optimization_guide::AIPageContentResultOrError snapshot_result);
+ 
+   base::WeakPtrFactory<PrometheusPageAdapter> weak_factory_{this};
+ };
+-- 
+2.54.0 (Apple Git-157)
+

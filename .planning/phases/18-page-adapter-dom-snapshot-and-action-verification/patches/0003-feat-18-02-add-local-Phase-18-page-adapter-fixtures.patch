@@ -1,0 +1,343 @@
+From 442bcdc46c5746806967f0b91b4e46e1d0610d30 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Tue, 7 Jul 2026 11:01:52 -0500
+Subject: [PATCH 03/38] feat(18-02): add local Phase 18 page adapter fixtures
+
+- Add read_page.html with visible/hidden/offscreen/long-text and
+  aria-label markers, plus after-click navigation marker
+- Add forms.html with labelled text/textarea/select/checkbox inputs
+  and enabled/disabled submit buttons
+- Add dynamic_dom.html with mutate button, mutation log, repeat
+  counter, and a delayed async DOM mutation
+- Add same_origin_frame.html embedding child_frame.html for
+  same-origin frame targeting coverage
+- Add sandbox_frame.html with a sandboxed (opaque-origin) iframe for
+  restricted-frame denial coverage
+- Add navigation_click.html with link/button navigation to
+  read_page.html#after-click
+- Add drag_drop.html with drag-source/drop-target elements and
+  dragstart/dragover/drop event logging
+- All fixtures use inline script/CSS only, no remote resources, no
+  secrets, no absolute file paths
+---
+ .../prometheus/page_adapter/child_frame.html  | 12 ++++
+ .../prometheus/page_adapter/drag_drop.html    | 55 ++++++++++++++++
+ .../prometheus/page_adapter/dynamic_dom.html  | 34 ++++++++++
+ .../data/prometheus/page_adapter/forms.html   | 40 ++++++++++++
+ .../page_adapter/navigation_click.html        | 17 +++++
+ .../prometheus/page_adapter/read_page.html    | 64 +++++++++++++++++++
+ .../page_adapter/same_origin_frame.html       | 11 ++++
+ .../page_adapter/sandbox_frame.html           | 19 ++++++
+ 8 files changed, 252 insertions(+)
+ create mode 100644 chrome/test/data/prometheus/page_adapter/child_frame.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/drag_drop.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/dynamic_dom.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/forms.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/navigation_click.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/read_page.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/same_origin_frame.html
+ create mode 100644 chrome/test/data/prometheus/page_adapter/sandbox_frame.html
+
+diff --git a/chrome/test/data/prometheus/page_adapter/child_frame.html b/chrome/test/data/prometheus/page_adapter/child_frame.html
+new file mode 100644
+index 0000000000..c81d93d501
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/child_frame.html
+@@ -0,0 +1,12 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Child Frame Fixture</title>
++  </head>
++  <body>
++    <label for="prometheus-child-input">Child input</label>
++    <input id="prometheus-child-input" type="text" name="child-name" value="">
++    <button id="prometheus-child-button">Child button</button>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/drag_drop.html b/chrome/test/data/prometheus/page_adapter/drag_drop.html
+new file mode 100644
+index 0000000000..167fdec7b7
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/drag_drop.html
+@@ -0,0 +1,55 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Drag Drop Fixture</title>
++    <style>
++      #drag-source {
++        width: 100px;
++        height: 100px;
++        background-color: thistle;
++        position: absolute;
++        left: 50px;
++        top: 50px;
++      }
++      #drop-target {
++        width: 200px;
++        height: 200px;
++        background-color: burlywood;
++        position: absolute;
++        left: 400px;
++        top: 300px;
++      }
++    </style>
++  </head>
++  <body>
++    <div id="drag-source" draggable="true"></div>
++    <div id="drop-target"></div>
++    <output id="drop-log"></output>
++    <script>
++      const source = document.getElementById('drag-source');
++      const target = document.getElementById('drop-target');
++      const log = document.getElementById('drop-log');
++      const events = [];
++
++      const recordEvent = (event) =>
++          events.push(`${event.type}[${event.clientX},${event.clientY}]`);
++
++      source.addEventListener('dragstart', recordEvent);
++      source.addEventListener('drag', recordEvent);
++      target.addEventListener('dragenter', (event) => {
++        recordEvent(event);
++        event.preventDefault();
++      });
++      target.addEventListener('dragover', (event) => {
++        recordEvent(event);
++        event.preventDefault();
++      });
++      target.addEventListener('drop', (event) => {
++        recordEvent(event);
++        event.preventDefault();
++        log.textContent = 'dropped';
++      });
++    </script>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/dynamic_dom.html b/chrome/test/data/prometheus/page_adapter/dynamic_dom.html
+new file mode 100644
+index 0000000000..25b5b2eef6
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/dynamic_dom.html
+@@ -0,0 +1,34 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Dynamic DOM Fixture</title>
++  </head>
++  <body>
++    <button id="mutate-button">Mutate</button>
++    <output id="mutation-log"></output>
++    <output id="repeat-count">0</output>
++    <div id="delayed-mutation-target"></div>
++    <script>
++      let repeatCount = 0;
++      const mutationLog = document.getElementById('mutation-log');
++      const repeatCountOutput = document.getElementById('repeat-count');
++
++      document.getElementById('mutate-button').addEventListener(
++          'click', () => {
++            repeatCount += 1;
++            repeatCountOutput.textContent = String(repeatCount);
++            mutationLog.textContent =
++                'mutated:' + repeatCount;
++          });
++
++      // Delayed DOM mutation that appears after a short async delay, for
++      // wait/change-report coverage that must not rely on a fixed sleep.
++      setTimeout(() => {
++        const target = document.getElementById('delayed-mutation-target');
++        target.textContent = 'Prometheus delayed mutation complete';
++        target.id = 'delayed-mutation-complete';
++      }, 50);
++    </script>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/forms.html b/chrome/test/data/prometheus/page_adapter/forms.html
+new file mode 100644
+index 0000000000..dc92ace321
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/forms.html
+@@ -0,0 +1,40 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Forms Fixture</title>
++  </head>
++  <body>
++    <form id="prometheus-form">
++      <label for="prometheus-name-input">Name</label>
++      <input id="prometheus-name-input" type="text" name="name" value="">
++
++      <label for="prometheus-notes">Notes</label>
++      <textarea id="prometheus-notes" name="notes"></textarea>
++
++      <label for="prometheus-choice">Choice</label>
++      <select id="prometheus-choice" name="choice">
++        <option value="one">One</option>
++        <option value="two">Two</option>
++        <option value="three">Three</option>
++      </select>
++
++      <label for="prometheus-checkbox">Agree</label>
++      <input id="prometheus-checkbox" type="checkbox" name="agree">
++
++      <button id="prometheus-submit" type="submit">Submit</button>
++      <button id="prometheus-disabled" type="button" disabled>Disabled</button>
++    </form>
++    <div id="prometheus-submitted-marker" style="display:none">
++      Prometheus form submitted marker
++    </div>
++    <script>
++      document.getElementById('prometheus-form').addEventListener(
++          'submit', (event) => {
++            event.preventDefault();
++            document.getElementById('prometheus-submitted-marker').style
++                .display = '';
++          });
++    </script>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/navigation_click.html b/chrome/test/data/prometheus/page_adapter/navigation_click.html
+new file mode 100644
+index 0000000000..d5c41b7022
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/navigation_click.html
+@@ -0,0 +1,17 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Navigation Click Fixture</title>
++  </head>
++  <body>
++    <h1 id="navigation-heading">Prometheus navigation click fixture</h1>
++    <a id="prometheus-navigate-link" href="read_page.html#after-click">
++      Navigate to read_page
++    </a>
++    <button id="prometheus-navigate-button" type="button"
++            onclick="location.href = 'read_page.html#after-click';">
++      Navigate via button
++    </button>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/read_page.html b/chrome/test/data/prometheus/page_adapter/read_page.html
+new file mode 100644
+index 0000000000..5f775894ef
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/read_page.html
+@@ -0,0 +1,64 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Read Page Fixture</title>
++    <style>
++      #hidden-text {
++        display: none;
++      }
++      #offscreen-text {
++        position: absolute;
++        left: -9999px;
++        top: -9999px;
++      }
++    </style>
++  </head>
++  <body>
++    <h1 id="visible-heading">Prometheus visible text fixture</h1>
++    <p id="visible-paragraph">
++      This paragraph is visible and should be included in read_page output.
++    </p>
++    <p id="hidden-text">
++      This text is hidden with display:none and should not be reported as
++      visible page text.
++    </p>
++    <p id="offscreen-text">
++      This text is moved off-screen and should not be reported as visible
++      page text.
++    </p>
++    <p id="long-text">
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++      Repeated long text fixture for truncation coverage.
++    </p>
++    <button id="aria-label-button" aria-label="Prometheus aria label fixture">
++      *
++    </button>
++    <div id="after-click-marker" style="display:none">
++      Prometheus after-click navigation marker
++    </div>
++    <script>
++      if (location.hash === '#after-click') {
++        document.getElementById('after-click-marker').style.display = '';
++      }
++    </script>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/same_origin_frame.html b/chrome/test/data/prometheus/page_adapter/same_origin_frame.html
+new file mode 100644
+index 0000000000..fe5f0b3e28
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/same_origin_frame.html
+@@ -0,0 +1,11 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Same Origin Frame Fixture</title>
++  </head>
++  <body>
++    <h1 id="parent-heading">Prometheus same-origin parent frame</h1>
++    <iframe id="prometheus-child-frame" src="child_frame.html"></iframe>
++  </body>
++</html>
+diff --git a/chrome/test/data/prometheus/page_adapter/sandbox_frame.html b/chrome/test/data/prometheus/page_adapter/sandbox_frame.html
+new file mode 100644
+index 0000000000..1f912a484a
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/sandbox_frame.html
+@@ -0,0 +1,19 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Sandbox Frame Fixture</title>
++  </head>
++  <body>
++    <h1 id="parent-heading">Prometheus sandbox parent frame</h1>
++    <!--
++      Sandboxed with an empty sandbox attribute (no allow-same-origin), which
++      forces the child frame into an opaque origin. Frame resolution must
++      deny this target explicitly rather than silently falling back to
++      another frame (D-11, T-18-02).
++    -->
++    <iframe id="prometheus-sandboxed-frame" sandbox
++            srcdoc="&lt;p id=&quot;sandboxed-content&quot;&gt;Prometheus sandboxed content that must not be readable&lt;/p&gt;">
++    </iframe>
++  </body>
++</html>
+-- 
+2.54.0 (Apple Git-157)
+

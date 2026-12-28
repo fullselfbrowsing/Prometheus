@@ -1,0 +1,126 @@
+From bddc1618aa66a6208166e7bc63c3a128a9b91a24 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Tue, 7 Jul 2026 10:52:02 -0500
+Subject: [PATCH 02/38] feat(18-01): keep page content out of audit metadata
+
+- Extend kDisallowedAuditMetadataTerms with dom_snapshot, page_snapshot,
+  script, javascript, js_snippet, selector, element_ref, typed_text,
+  file_path, drop_path, page_html, page_content, and local_path
+- Add unit coverage asserting these terms are rejected in both direct
+  metadata checks and changed_state, while stable Phase 18 constants
+  (visible_text_returned, snapshot_returned, js_executed,
+  element_clicked, verification_timeout, file_drop_denied,
+  stuck_action_detected) remain accepted
+---
+ .../prometheus/prometheus_agent_audit.cc      |  8 +-
+ .../prometheus_agent_audit_unittest.cc        | 75 +++++++++++++++++++
+ 2 files changed, 80 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_agent_audit.cc b/chrome/browser/prometheus/prometheus_agent_audit.cc
+index 9b417bd7c1..48cc8df15a 100644
+--- a/chrome/browser/prometheus/prometheus_agent_audit.cc
++++ b/chrome/browser/prometheus/prometheus_agent_audit.cc
+@@ -14,9 +14,11 @@ namespace prometheus {
+ 
+ namespace {
+ 
+-constexpr auto kDisallowedAuditMetadataTerms =
+-    std::to_array<std::string_view>({"prompt", "secret", "page_text", "vault",
+-                                     "provider_key", "raw_url", "dom_text"});
++constexpr auto kDisallowedAuditMetadataTerms = std::to_array<std::string_view>(
++    {"prompt", "secret", "page_text", "vault", "provider_key", "raw_url",
++     "dom_text", "dom_snapshot", "page_snapshot", "script", "javascript",
++     "js_snippet", "selector", "element_ref", "typed_text", "file_path",
++     "drop_path", "page_html", "page_content", "local_path"});
+ 
+ }  // namespace
+ 
+diff --git a/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc b/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
+index 49a652bdfb..822faa7317 100644
+--- a/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
+@@ -24,6 +24,81 @@ TEST_F(PrometheusAgentAuditTest, RejectsUnsafeMetadataTerms) {
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("navigation_started"));
+ }
+ 
++TEST_F(PrometheusAgentAuditTest, RejectsPageContentBearingMetadataTerms) {
++  // Phase 18 (D-02, D-24): page text, DOM, script, selector, typed-text,
++  // file-path, and secret-bearing terms must never appear in audit metadata.
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("typed_text"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("selector"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("script"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("dom_snapshot"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("file_path"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("page_snapshot"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("javascript"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("js_snippet"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("element_ref"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("drop_path"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("page_html"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("page_content"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("local_path"));
++
++  // Uppercase and mixed content containing a disallowed term must also be
++  // rejected, since matching is case-insensitive substring matching.
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("Selector matched #submit"));
++  EXPECT_FALSE(IsAgentRouteAuditMetadataSafe("SCRIPT_EXECUTED"));
++}
++
++TEST_F(PrometheusAgentAuditTest, AcceptsStablePage18ChangedStateConstants) {
++  // Phase 18 stable vocabulary: metadata-safe constants describing that
++  // content was returned/acted upon, without carrying the content itself.
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("visible_text_returned"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("snapshot_returned"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("js_executed"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("element_clicked"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("verification_timeout"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("file_drop_denied"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("stuck_action_detected"));
++}
++
++TEST_F(PrometheusAgentAuditTest, RejectsPageContentBearingChangedState) {
++  AgentRouteAuditLog log(4);
++  AgentRouteAuditRecord typed_text_record;
++  typed_text_record.route_name = AgentRouteName::kUnsupportedPageAction;
++  typed_text_record.changed_state = {"typed_text:do-not-store"};
++  EXPECT_FALSE(log.Append(typed_text_record));
++
++  AgentRouteAuditRecord selector_record;
++  selector_record.route_name = AgentRouteName::kUnsupportedPageAction;
++  selector_record.changed_state = {"selector:#submit-button"};
++  EXPECT_FALSE(log.Append(selector_record));
++
++  AgentRouteAuditRecord script_record;
++  script_record.route_name = AgentRouteName::kUnsupportedPageAction;
++  script_record.changed_state = {"script:document.title"};
++  EXPECT_FALSE(log.Append(script_record));
++
++  AgentRouteAuditRecord dom_snapshot_record;
++  dom_snapshot_record.route_name = AgentRouteName::kUnsupportedPageAction;
++  dom_snapshot_record.changed_state = {"dom_snapshot:full-tree"};
++  EXPECT_FALSE(log.Append(dom_snapshot_record));
++
++  AgentRouteAuditRecord file_path_record;
++  file_path_record.route_name = AgentRouteName::kUnsupportedPageAction;
++  file_path_record.changed_state = {"file_path:/Users/example/secret.txt"};
++  EXPECT_FALSE(log.Append(file_path_record));
++
++  EXPECT_EQ(0u, log.size());
++}
++
++TEST_F(PrometheusAgentAuditTest, AcceptsPage18StableChangedStateRecord) {
++  AgentRouteAuditLog log(4);
++  AgentRouteAuditRecord record;
++  record.route_name = AgentRouteName::kReadPage;
++  record.changed_state = {"visible_text_returned", "snapshot_returned"};
++
++  EXPECT_TRUE(log.Append(record));
++  EXPECT_EQ(1u, log.size());
++}
++
+ TEST_F(PrometheusAgentAuditTest, BoundsAndPreservesRecentRecordsInOrder) {
+   AgentRouteAuditLog log(2);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

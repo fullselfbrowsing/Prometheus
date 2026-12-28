@@ -1,0 +1,143 @@
+From 71fd5fee261888309c27ab0eefee4b8e485b262c Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:33:15 -0500
+Subject: [PATCH 29/38] test(18-07): add failing repeated-action history
+ coverage
+
+- define per-session and per-tab repeat isolation expectations
+- require a last-ten detection window and fifty-entry storage cap
+- require the global session-tab key map to remain bounded
+---
+ chrome/browser/prometheus/BUILD.gn            |   1 +
+ ...prometheus_page_action_history_unittest.cc | 107 ++++++++++++++++++
+ 2 files changed, 108 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_action_history_unittest.cc
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 98771dfcbb..69325d0744 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -203,6 +203,7 @@ test("prometheus_unittests") {
+     "prometheus_color_mixer_unittest.cc",
+     "prometheus_css_emission_unittest.cc",
+     "prometheus_page_adapter_unittest.cc",
++    "prometheus_page_action_history_unittest.cc",
+     "prometheus_page_js_executor_unittest.cc",
+     "prometheus_page_snapshot_unittest.cc",
+     "prometheus_page_waiter_unittest.cc",
+diff --git a/chrome/browser/prometheus/prometheus_page_action_history_unittest.cc b/chrome/browser/prometheus/prometheus_page_action_history_unittest.cc
+new file mode 100644
+index 0000000000..33d16fcc18
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_action_history_unittest.cc
+@@ -0,0 +1,107 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_action_history.h"
++
++#include <string>
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace prometheus {
++
++namespace {
++
++PrometheusActionFingerprint Fingerprint(std::string session_id,
++                                        int32_t tab_handle_value,
++                                        std::string fingerprint) {
++  return {.session_id = std::move(session_id),
++          .tab_handle_value = tab_handle_value,
++          .fingerprint = std::move(fingerprint)};
++}
++
++TEST(PrometheusPageActionHistoryTest, ThirdIdenticalFingerprintIsRepeated) {
++  PrometheusPageActionHistory history;
++  const PrometheusActionFingerprint entry =
++      Fingerprint("session-a", 7, "click:document-token:42");
++
++  EXPECT_FALSE(history.RecordAndCheck(entry));
++  EXPECT_FALSE(history.RecordAndCheck(entry));
++  EXPECT_TRUE(history.RecordAndCheck(entry));
++  EXPECT_TRUE(history.RecordAndCheck(entry));
++}
++
++TEST(PrometheusPageActionHistoryTest, SessionsAndTabsAreIsolated) {
++  PrometheusPageActionHistory history;
++  const PrometheusActionFingerprint entry =
++      Fingerprint("session-a", 7, "click:document-token:42");
++
++  EXPECT_FALSE(history.RecordAndCheck(entry));
++  EXPECT_FALSE(history.RecordAndCheck(entry));
++  EXPECT_FALSE(history.RecordAndCheck(
++      Fingerprint("session-b", 7, "click:document-token:42")));
++  EXPECT_FALSE(history.RecordAndCheck(
++      Fingerprint("session-a", 8, "click:document-token:42")));
++  EXPECT_TRUE(history.RecordAndCheck(entry));
++}
++
++TEST(PrometheusPageActionHistoryTest, OnlyMostRecentTenEntriesAreDetected) {
++  PrometheusPageActionHistory history;
++  const PrometheusActionFingerprint repeated =
++      Fingerprint("session-a", 7, "click:document-token:42");
++
++  EXPECT_FALSE(history.RecordAndCheck(repeated));
++  EXPECT_FALSE(history.RecordAndCheck(repeated));
++  for (int i = 0; i < 9; ++i) {
++    EXPECT_FALSE(history.RecordAndCheck(Fingerprint(
++        "session-a", 7,
++        base::StrCat({"hover:document-token:", base::NumberToString(i)}))));
++  }
++  EXPECT_FALSE(history.RecordAndCheck(repeated));
++}
++
++TEST(PrometheusPageActionHistoryTest, PerTargetHistoryIsCappedAtFifty) {
++  PrometheusPageActionHistory history;
++
++  for (int i = 0; i < 100; ++i) {
++    EXPECT_FALSE(history.RecordAndCheck(Fingerprint(
++        "session-a", 7,
++        base::StrCat({"click:document-token:", base::NumberToString(i)}))));
++  }
++
++  EXPECT_EQ(50u, history.GetEntryCountForTesting("session-a", 7));
++}
++
++TEST(PrometheusPageActionHistoryTest, TargetKeyMapIsGloballyBounded) {
++  PrometheusPageActionHistory history;
++
++  for (int i = 0; i < 300; ++i) {
++    EXPECT_FALSE(history.RecordAndCheck(
++        Fingerprint(base::StrCat({"session-", base::NumberToString(i)}), 7,
++                    "click:document-token:42")));
++  }
++
++  EXPECT_EQ(256u, history.GetKeyCountForTesting());
++  EXPECT_EQ(0u, history.GetEntryCountForTesting("session-0", 7));
++  EXPECT_EQ(1u, history.GetEntryCountForTesting("session-299", 7));
++}
++
++TEST(PrometheusPageActionHistoryTest, ClearRemovesEveryTargetHistory) {
++  PrometheusPageActionHistory history;
++  history.RecordAndCheck(
++      Fingerprint("session-a", 7, "clear:document-token:42"));
++  history.RecordAndCheck(
++      Fingerprint("session-b", 8, "scroll:document-token:84"));
++
++  history.Clear();
++
++  EXPECT_EQ(0u, history.GetKeyCountForTesting());
++  EXPECT_EQ(0u, history.GetEntryCountForTesting("session-a", 7));
++}
++
++}  // namespace
++
++}  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

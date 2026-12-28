@@ -1,0 +1,339 @@
+From b31158ccdb4d589dc4bdf731cdcdd21f84c22546 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 13:19:54 -0500
+Subject: [PATCH 35/38] test(18-08): specify mutation readback and frame
+ denials
+
+---
+ .../prometheus_page_adapter_browsertest.cc    | 276 ++++++++++++++++++
+ 1 file changed, 276 insertions(+)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index 80129b348e..c23525d634 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -16,10 +16,16 @@
+ #include "chrome/test/base/in_process_browser_test.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/result_codes.h"
+ #include "content/public/test/browser_test.h"
+ #include "content/public/test/browser_test_utils.h"
++#include "content/public/test/fenced_frame_test_util.h"
++#include "content/public/test/no_renderer_crashes_assertion.h"
++#include "content/public/test/prerender_test_util.h"
+ #include "content/public/test/test_navigation_observer.h"
++#include "net/dns/mock_host_resolver.h"
+ #include "url/gurl.h"
+ 
+ namespace prometheus {
+@@ -52,6 +58,11 @@ const base::DictValue* FindSnapshotNode(const base::ListValue& nodes,
+ 
+ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+  public:
++  void SetUpOnMainThread() override {
++    InProcessBrowserTest::SetUpOnMainThread();
++    host_resolver()->AddRule("*", "127.0.0.1");
++  }
++
+   TabListInterface* tab_list() { return TabListInterface::From(browser()); }
+ 
+   tabs::TabInterface* active_tab() { return tab_list()->GetActiveTab(); }
+@@ -88,6 +99,22 @@ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+     return target;
+   }
+ 
++  AgentFrameTarget FrameTargetFor(content::RenderFrameHost* frame) {
++    AgentFrameTarget target;
++    target.render_process_id = frame->GetProcess()->GetDeprecatedID();
++    target.render_frame_routing_id = frame->GetRoutingID();
++    return target;
++  }
++
++  AgentRouteRequest FrameReadRequest(std::string_view session_id,
++                                     tabs::TabInterface* tab,
++                                     content::RenderFrameHost* frame) {
++    AgentRouteRequest request = Request(AgentRouteName::kReadPage, session_id);
++    request.target = TargetFor(tab);
++    request.page_request.emplace().frame = FrameTargetFor(frame);
++    return request;
++  }
++
+   GURL FixtureUrl(std::string_view file) {
+     return embedded_test_server()->GetURL("/prometheus/page_adapter/" +
+                                           std::string(file));
+@@ -195,6 +222,29 @@ class PrometheusPageActionBrowserTest
+   }
+ };
+ 
++class PrometheusPrerenderedFrameBrowserTest
++    : public PrometheusPageAdapterBrowserTest {
++ public:
++  PrometheusPrerenderedFrameBrowserTest()
++      : prerender_helper_(base::BindRepeating(
++            &PrometheusPrerenderedFrameBrowserTest::ActiveWebContents,
++            base::Unretained(this))) {}
++
++ protected:
++  content::WebContents* ActiveWebContents() {
++    tabs::TabInterface* tab = active_tab();
++    return tab ? tab->GetContents() : nullptr;
++  }
++
++  content::test::PrerenderTestHelper prerender_helper_;
++};
++
++class PrometheusFencedFrameBrowserTest
++    : public PrometheusPageAdapterBrowserTest {
++ protected:
++  content::test::FencedFrameTestHelper fenced_frame_helper_;
++};
++
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        FixturesLoadFromEmbeddedServer) {
+   ASSERT_TRUE(embedded_test_server()->Start());
+@@ -478,6 +528,166 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        "mutated:1");
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       SameOriginFrameReadSucceeds) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Same-origin frame read");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab =
++      OpenFixture("same_origin_frame.html", session_id);
++  ASSERT_TRUE(target_tab);
++  content::RenderFrameHost* child = content::ChildFrameAt(
++      target_tab->GetContents()->GetPrimaryMainFrame(), 0);
++  ASSERT_TRUE(child);
++
++  AgentRouteResult result =
++      Execute(FrameReadRequest(session_id, target_tab, child));
++
++  ASSERT_TRUE(result.ok) << result.message;
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_NE(std::string::npos,
++            result.page_result->visible_text.find("Child input"));
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       CrossOriginFrameIsRestricted) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Cross-origin frame denial");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab =
++      OpenFixture("same_origin_frame.html", session_id);
++  ASSERT_TRUE(target_tab);
++  const GURL cross_origin_url = embedded_test_server()->GetURL(
++      "cross-origin.test", "/prometheus/page_adapter/child_frame.html");
++  ASSERT_TRUE(content::NavigateIframeToURL(
++      target_tab->GetContents(), "prometheus-child-frame", cross_origin_url));
++  content::RenderFrameHost* child = content::ChildFrameAt(
++      target_tab->GetContents()->GetPrimaryMainFrame(), 0);
++  ASSERT_TRUE(child);
++
++  AgentRouteResult result =
++      Execute(FrameReadRequest(session_id, target_tab, child));
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_EQ(std::string::npos, result.message.find("Child input"));
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       SandboxedFrameIsRestricted) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Sandboxed frame denial");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab =
++      OpenFixture("sandbox_frame.html", session_id);
++  ASSERT_TRUE(target_tab);
++  content::RenderFrameHost* child = content::ChildFrameAt(
++      target_tab->GetContents()->GetPrimaryMainFrame(), 0);
++  ASSERT_TRUE(child);
++
++  AgentRouteResult result =
++      Execute(FrameReadRequest(session_id, target_tab, child));
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_EQ(std::string::npos, result.message.find("sandboxed content"));
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       DetachedFrameReturnsStaleTarget) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Detached frame denial");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab =
++      OpenFixture("same_origin_frame.html", session_id);
++  ASSERT_TRUE(target_tab);
++  content::RenderFrameHost* child = content::ChildFrameAt(
++      target_tab->GetContents()->GetPrimaryMainFrame(), 0);
++  ASSERT_TRUE(child);
++  const AgentFrameTarget detached_target = FrameTargetFor(child);
++  content::RenderFrameDeletedObserver deleted_observer(child);
++  ASSERT_TRUE(content::ExecJs(
++      target_tab->GetContents(),
++      "document.querySelector('#prometheus-child-frame').remove()"));
++  deleted_observer.WaitUntilDeleted();
++
++  AgentRouteRequest request = Request(AgentRouteName::kReadPage, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace().frame = detached_target;
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kStaleTarget, result.error_code);
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       CrashedFrameReturnsStaleTarget) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Crashed frame denial");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("read_page.html", session_id);
++  ASSERT_TRUE(target_tab);
++  content::WebContents* web_contents = target_tab->GetContents();
++  content::RenderProcessHost* process =
++      web_contents->GetPrimaryMainFrame()->GetProcess();
++  content::ScopedAllowRendererCrashes allow_renderer_crash(process);
++  content::RenderProcessHostWatcher process_exit(
++      process, content::RenderProcessHostWatcher::WATCH_FOR_PROCESS_EXIT);
++  ASSERT_TRUE(process->Shutdown(content::RESULT_CODE_KILLED));
++  process_exit.Wait();
++  ASSERT_TRUE(web_contents->IsCrashed());
++
++  AgentRouteRequest request = Request(AgentRouteName::kReadPage, session_id);
++  request.target = TargetFor(target_tab);
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kStaleTarget, result.error_code);
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPrerenderedFrameBrowserTest,
++                       PrerenderedFrameIsRestricted) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Prerendered frame denial");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("read_page.html", session_id);
++  ASSERT_TRUE(target_tab);
++  const content::PrerenderHostId host_id =
++      prerender_helper_.AddPrerender(FixtureUrl("execute_js.html"));
++  content::RenderFrameHost* prerendered_frame =
++      prerender_helper_.GetPrerenderedMainFrameHost(host_id);
++  ASSERT_TRUE(prerendered_frame);
++
++  AgentRouteResult result =
++      Execute(FrameReadRequest(session_id, target_tab, prerendered_frame));
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusFencedFrameBrowserTest,
++                       FencedFrameIsRestricted) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Fenced frame denial");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("read_page.html", session_id);
++  ASSERT_TRUE(target_tab);
++  content::RenderFrameHost* fenced_frame =
++      fenced_frame_helper_.CreateFencedFrame(
++          target_tab->GetContents()->GetPrimaryMainFrame(),
++          embedded_test_server()->GetURL(
++              "/set-header-with-file/chrome/test/data/prometheus/"
++              "page_adapter/child_frame.html?"
++              "Supports-Loading-Mode: fenced-frame"));
++  ASSERT_TRUE(fenced_frame);
++
++  AgentRouteResult result =
++      Execute(FrameReadRequest(session_id, target_tab, fenced_frame));
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++}
++
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        ExecuteJsReturnsSerializedValue) {
+   ASSERT_TRUE(embedded_test_server()->Start());
+@@ -508,6 +718,72 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+   ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "status");
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsVerifiesMutationWithReadBack) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript mutation verification");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript =
++      "document.querySelector('h1').textContent = 'Verified mutation'; "
++      "'mutation complete'";
++  request.page_request->javascript_permission_granted = true;
++  request.page_request->verify_mutation = true;
++  AgentRouteResult result = Execute(request);
++
++  ASSERT_TRUE(result.ok) << result.message;
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_TRUE(result.page_result->verification_succeeded);
++  EXPECT_EQ("\"mutation complete\"", result.page_result->javascript_value_json);
++  std::optional<base::DictValue> report = base::JSONReader::ReadDict(
++      result.page_result->change_report_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(report.has_value());
++  EXPECT_EQ("js_mutation_verified", *report->FindString("changed_state"));
++  EXPECT_TRUE(report->FindBool("document_changed").value_or(false));
++  EXPECT_EQ("Verified mutation",
++            content::EvalJs(target_tab->GetContents(),
++                            "document.querySelector('h1').textContent"));
++  ExpectLastAuditState(AgentRouteName::kExecuteJs, "js_mutation_verified",
++                       "Verified mutation");
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsReportsNoVerifiedChange) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript no-change verification");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript = "document.querySelectorAll('li').length";
++  request.page_request->javascript_permission_granted = true;
++  request.page_request->verify_mutation = true;
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->verification_succeeded);
++  EXPECT_EQ("3", result.page_result->javascript_value_json);
++  std::optional<base::DictValue> report = base::JSONReader::ReadDict(
++      result.page_result->change_report_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(report.has_value());
++  EXPECT_EQ("no_verified_change", *report->FindString("changed_state"));
++  EXPECT_FALSE(report->FindBool("document_changed").value_or(true));
++  ExpectLastAuditState(AgentRouteName::kExecuteJs, "no_verified_change",
++                       "querySelectorAll");
++}
++
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        ExecuteJsSurfacesScriptFailure) {
+   ASSERT_TRUE(embedded_test_server()->Start());
+-- 
+2.54.0 (Apple Git-157)
+

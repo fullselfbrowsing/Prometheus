@@ -1,0 +1,317 @@
+From 631db55630645174ffc9310dc98fa84953c389b5 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 08:20:53 -0500
+Subject: [PATCH 20/38] feat(18-04): add isolated renderer script contract
+
+- register a Prometheus frame-associated Mojo interface in every RenderFrame
+- execute scripts in a dedicated isolated world with bounded JSON results
+- keep the C++ and Android isolated-world ID mirrors synchronized
+---
+ .../common/ChromeIsolatedWorldIds.java        |   4 +-
+ chrome/common/BUILD.gn                        |   1 +
+ chrome/common/chrome_isolated_world_ids.h     |   3 +
+ chrome/common/prometheus_render_frame.mojom   |  19 +++
+ chrome/renderer/BUILD.gn                      |   2 +
+ .../chrome_content_renderer_client.cc         |   3 +-
+ .../prometheus_render_frame_observer.cc       | 114 ++++++++++++++++++
+ .../prometheus_render_frame_observer.h        |  56 +++++++++
+ 8 files changed, 200 insertions(+), 2 deletions(-)
+ create mode 100644 chrome/common/prometheus_render_frame.mojom
+ create mode 100644 chrome/renderer/prometheus_render_frame_observer.cc
+ create mode 100644 chrome/renderer/prometheus_render_frame_observer.h
+
+diff --git a/chrome/android/java/src/org/chromium/chrome/browser/common/ChromeIsolatedWorldIds.java b/chrome/android/java/src/org/chromium/chrome/browser/common/ChromeIsolatedWorldIds.java
+index 89348f2218..0a18025078 100644
+--- a/chrome/android/java/src/org/chromium/chrome/browser/common/ChromeIsolatedWorldIds.java
++++ b/chrome/android/java/src/org/chromium/chrome/browser/common/ChromeIsolatedWorldIds.java
+@@ -24,6 +24,7 @@ import java.lang.annotation.RetentionPolicy;
+     ChromeIsolatedWorldIds.ISOLATED_WORLD_ID_INDIGO,
+     ChromeIsolatedWorldIds.ISOLATED_WORLD_ID_CHROME_INTERNAL,
+     ChromeIsolatedWorldIds.ISOLATED_WORLD_UNUSED_MAC,
++    ChromeIsolatedWorldIds.ISOLATED_WORLD_ID_PROMETHEUS,
+     ChromeIsolatedWorldIds.ISOLATED_WORLD_ID_UNUSED_EXTENSIONS
+ })
+ @Retention(RetentionPolicy.SOURCE)
+@@ -33,6 +34,7 @@ public @interface ChromeIsolatedWorldIds {
+     int ISOLATED_WORLD_ID_INDIGO = IsolatedWorldIds.ISOLATED_WORLD_ID_CONTENT_END + 2;
+     int ISOLATED_WORLD_ID_CHROME_INTERNAL = IsolatedWorldIds.ISOLATED_WORLD_ID_CONTENT_END + 3;
+     int ISOLATED_WORLD_UNUSED_MAC = IsolatedWorldIds.ISOLATED_WORLD_ID_CONTENT_END + 4;
+-    int ISOLATED_WORLD_ID_UNUSED_EXTENSIONS = IsolatedWorldIds.ISOLATED_WORLD_ID_CONTENT_END + 5;
++    int ISOLATED_WORLD_ID_PROMETHEUS = IsolatedWorldIds.ISOLATED_WORLD_ID_CONTENT_END + 5;
++    int ISOLATED_WORLD_ID_UNUSED_EXTENSIONS = IsolatedWorldIds.ISOLATED_WORLD_ID_CONTENT_END + 6;
+ }
+ // LINT.ThenChange(//chrome/common/chrome_isolated_world_ids.h)
+diff --git a/chrome/common/BUILD.gn b/chrome/common/BUILD.gn
+index 9084047f2f..f3aae5f4af 100644
+--- a/chrome/common/BUILD.gn
++++ b/chrome/common/BUILD.gn
+@@ -679,6 +679,7 @@ mojom("mojo_bindings") {
+     "network_easter_egg.mojom",
+     "open_search_description_document_handler.mojom",
+     "plugin.mojom",
++    "prometheus_render_frame.mojom",
+     "renderer_configuration.mojom",
+     "trusted_vault_encryption_keys_extension.mojom",
+   ]
+diff --git a/chrome/common/chrome_isolated_world_ids.h b/chrome/common/chrome_isolated_world_ids.h
+index 846e4777c4..9438349beb 100644
+--- a/chrome/common/chrome_isolated_world_ids.h
++++ b/chrome/common/chrome_isolated_world_ids.h
+@@ -24,6 +24,9 @@ enum ChromeIsolatedWorldIDs {
+   ISOLATED_WORLD_ID_APPLESCRIPT,
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++  // Isolated world ID for Prometheus agent script execution.
++  ISOLATED_WORLD_ID_PROMETHEUS,
++
+   // Numbers for isolated worlds for extensions are set in
+   // extensions/renderer/script_injection.cc, and are are greater than or equal
+   // to this number.
+diff --git a/chrome/common/prometheus_render_frame.mojom b/chrome/common/prometheus_render_frame.mojom
+new file mode 100644
+index 0000000000..887dbeec20
+--- /dev/null
++++ b/chrome/common/prometheus_render_frame.mojom
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++module chrome.mojom;
++
++import "mojo/public/mojom/base/string16.mojom";
++
++struct PrometheusScriptResult {
++  bool ok;
++  string value_json;
++  string error_message;
++};
++
++// Frame-associated renderer operations used by the Prometheus page adapter.
++interface PrometheusRenderFrame {
++  ExecuteScript(mojo_base.mojom.String16 script, bool expects_mutation)
++      => (PrometheusScriptResult result);
++};
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index 0b67d84a2a..bd82489a59 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -86,6 +86,8 @@ static_library("renderer") {
+     "plugins/non_loadable_plugin_placeholder.h",
+     "plugins/pdf_plugin_placeholder.cc",
+     "plugins/pdf_plugin_placeholder.h",
++    "prometheus_render_frame_observer.cc",
++    "prometheus_render_frame_observer.h",
+     "supervised_user/supervised_user_error_page_controller.cc",
+     "supervised_user/supervised_user_error_page_controller.h",
+     "supervised_user/supervised_user_error_page_controller_delegate.h",
+diff --git a/chrome/renderer/chrome_content_renderer_client.cc b/chrome/renderer/chrome_content_renderer_client.cc
+index 1579f8e079..d1392c3c8b 100644
+--- a/chrome/renderer/chrome_content_renderer_client.cc
++++ b/chrome/renderer/chrome_content_renderer_client.cc
+@@ -65,6 +65,7 @@
+ #include "chrome/renderer/plugins/non_loadable_plugin_placeholder.h"
+ #include "chrome/renderer/plugins/pdf_plugin_placeholder.h"
+ #include "chrome/renderer/process_state.h"
++#include "chrome/renderer/prometheus_render_frame_observer.h"
+ #include "chrome/renderer/supervised_user/supervised_user_error_page_controller_delegate_impl.h"
+ #include "chrome/renderer/trusted_vault_encryption_keys_extension.h"
+ #include "chrome/renderer/url_loader_throttle_provider_impl.h"
+@@ -610,6 +611,7 @@ void ChromeContentRendererClient::RenderFrameCreated(
+   service_manager::BinderRegistry* registry = render_frame_observer->registry();
+ 
+   new prerender::NoStatePrefetchRenderFrameObserver(render_frame);
++  new prometheus::PrometheusRenderFrameObserver(render_frame);
+ 
+   auto content_settings_delegate =
+       std::make_unique<ChromeContentSettingsAgentDelegate>(render_frame);
+@@ -1636,4 +1638,3 @@ void ChromeContentRendererClient::AppendContentSecurityPolicy(
+                   network::mojom::ContentSecurityPolicySource::kHTTP});
+ #endif
+ }
+-
+diff --git a/chrome/renderer/prometheus_render_frame_observer.cc b/chrome/renderer/prometheus_render_frame_observer.cc
+new file mode 100644
+index 0000000000..2c6b954863
+--- /dev/null
++++ b/chrome/renderer/prometheus_render_frame_observer.cc
+@@ -0,0 +1,114 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/renderer/prometheus_render_frame_observer.h"
++
++#include <string>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/renderer/render_frame.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
++#include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
++#include "third_party/blink/public/platform/web_string.h"
++#include "third_party/blink/public/web/web_local_frame.h"
++#include "third_party/blink/public/web/web_script_source.h"
++#include "v8/include/v8-isolate.h"
++
++namespace prometheus {
++
++namespace {
++
++constexpr size_t kMaxScriptResultBytes = 65536;
++constexpr char kScriptFailureMessage[] =
++    "Script produced no convertible result or threw an exception";
++constexpr char kOversizedResultMessage[] =
++    "Script result exceeded 65536 bytes and was discarded";
++
++chrome::mojom::PrometheusScriptResultPtr ScriptFailure(
++    std::string error_message) {
++  auto script_result = chrome::mojom::PrometheusScriptResult::New();
++  script_result->ok = false;
++  script_result->error_message = std::move(error_message);
++  return script_result;
++}
++
++}  // namespace
++
++PrometheusRenderFrameObserver::PrometheusRenderFrameObserver(
++    content::RenderFrame* render_frame)
++    : content::RenderFrameObserver(render_frame) {
++  render_frame->GetAssociatedInterfaceRegistry()
++      ->AddInterface<chrome::mojom::PrometheusRenderFrame>(base::BindRepeating(
++          &PrometheusRenderFrameObserver::OnRenderFrameObserverRequest,
++          base::Unretained(this)));
++}
++
++PrometheusRenderFrameObserver::~PrometheusRenderFrameObserver() = default;
++
++void PrometheusRenderFrameObserver::ExecuteScript(
++    const std::u16string& script,
++    bool expects_mutation,
++    ExecuteScriptCallback callback) {
++  static_cast<void>(expects_mutation);
++  blink::WebLocalFrame* web_frame = render_frame()->GetWebFrame();
++  if (!web_frame) {
++    std::move(callback).Run(ScriptFailure(kScriptFailureMessage));
++    return;
++  }
++
++  v8::HandleScope handle_scope(web_frame->GetAgentGroupScheduler()->Isolate());
++  blink::WebScriptSource source(blink::WebString::FromUtf16(script));
++  web_frame->RequestExecuteScript(
++      ISOLATED_WORLD_ID_PROMETHEUS, base::span_from_ref(source),
++      blink::mojom::UserActivationOption::kDoNotActivate,
++      blink::mojom::EvaluationTiming::kAsynchronous,
++      blink::mojom::LoadEventBlockingOption::kDoNotBlock,
++      base::BindOnce(&PrometheusRenderFrameObserver::OnScriptExecuted,
++                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)),
++      blink::BackForwardCacheAware::kAllow,
++      blink::mojom::WantResultOption::kWantResult,
++      blink::mojom::PromiseResultOption::kAwait);
++}
++
++void PrometheusRenderFrameObserver::OnDestruct() {
++  delete this;
++}
++
++void PrometheusRenderFrameObserver::OnRenderFrameObserverRequest(
++    mojo::PendingAssociatedReceiver<chrome::mojom::PrometheusRenderFrame>
++        receiver) {
++  receivers_.Add(this, std::move(receiver));
++}
++
++void PrometheusRenderFrameObserver::OnScriptExecuted(
++    ExecuteScriptCallback callback,
++    std::optional<base::Value> result,
++    base::TimeTicks start_time) {
++  static_cast<void>(start_time);
++  if (!result.has_value()) {
++    std::move(callback).Run(ScriptFailure(kScriptFailureMessage));
++    return;
++  }
++
++  std::optional<std::string> value_json = base::WriteJson(*result);
++  if (!value_json.has_value()) {
++    std::move(callback).Run(ScriptFailure(kScriptFailureMessage));
++    return;
++  }
++  if (value_json->size() > kMaxScriptResultBytes) {
++    std::move(callback).Run(ScriptFailure(kOversizedResultMessage));
++    return;
++  }
++
++  auto script_result = chrome::mojom::PrometheusScriptResult::New();
++  script_result->ok = true;
++  script_result->value_json = std::move(*value_json);
++  std::move(callback).Run(std::move(script_result));
++}
++
++}  // namespace prometheus
+diff --git a/chrome/renderer/prometheus_render_frame_observer.h b/chrome/renderer/prometheus_render_frame_observer.h
+new file mode 100644
+index 0000000000..adc912d8a0
+--- /dev/null
++++ b/chrome/renderer/prometheus_render_frame_observer.h
+@@ -0,0 +1,56 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_RENDERER_PROMETHEUS_RENDER_FRAME_OBSERVER_H_
++#define CHROME_RENDERER_PROMETHEUS_RENDER_FRAME_OBSERVER_H_
++
++#include <optional>
++
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/common/prometheus_render_frame.mojom.h"
++#include "content/public/renderer/render_frame_observer.h"
++#include "mojo/public/cpp/bindings/associated_receiver_set.h"
++#include "mojo/public/cpp/bindings/pending_associated_receiver.h"
++
++namespace content {
++class RenderFrame;
++}
++
++namespace prometheus {
++
++class PrometheusRenderFrameObserver
++    : public content::RenderFrameObserver,
++      public chrome::mojom::PrometheusRenderFrame {
++ public:
++  explicit PrometheusRenderFrameObserver(content::RenderFrame* render_frame);
++  PrometheusRenderFrameObserver(const PrometheusRenderFrameObserver&) = delete;
++  PrometheusRenderFrameObserver& operator=(
++      const PrometheusRenderFrameObserver&) = delete;
++  ~PrometheusRenderFrameObserver() override;
++
++  // chrome::mojom::PrometheusRenderFrame:
++  void ExecuteScript(const std::u16string& script,
++                     bool expects_mutation,
++                     ExecuteScriptCallback callback) override;
++
++ private:
++  // content::RenderFrameObserver:
++  void OnDestruct() override;
++
++  void OnRenderFrameObserverRequest(
++      mojo::PendingAssociatedReceiver<chrome::mojom::PrometheusRenderFrame>
++          receiver);
++  void OnScriptExecuted(ExecuteScriptCallback callback,
++                        std::optional<base::Value> result,
++                        base::TimeTicks start_time);
++
++  mojo::AssociatedReceiverSet<chrome::mojom::PrometheusRenderFrame> receivers_;
++  base::WeakPtrFactory<PrometheusRenderFrameObserver> weak_ptr_factory_{this};
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_RENDERER_PROMETHEUS_RENDER_FRAME_OBSERVER_H_
+-- 
+2.54.0 (Apple Git-157)
+

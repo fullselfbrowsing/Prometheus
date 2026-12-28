@@ -1,0 +1,536 @@
+From 0f4ad7233005a20441ca3312c132cd4c1529e212 Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 09:51:18 -0500
+Subject: [PATCH 31/38] fix(22): CR-01 resolve embedded options guests
+
+---
+ chrome/browser/prometheus/BUILD.gn            |   7 +-
+ .../prometheus_extension_page_adapter.cc      |  17 +-
+ .../prometheus_extension_page_adapter.h       |   6 +-
+ ...metheus_extension_page_adapter_unittest.cc |   8 +
+ ...rometheus_extension_surface_browsertest.cc | 198 ++++++++++++++++--
+ .../prometheus_extension_surface_resolver.cc  |  45 +++-
+ .../prometheus_extension_surface_resolver.h   |   4 +-
+ chrome/browser/ui/views/prometheus/BUILD.gn   |   2 +
+ 8 files changed, 255 insertions(+), 32 deletions(-)
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 37824f8290..14b2bf851c 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -339,13 +339,15 @@ source_set("prometheus_extension_surface_resolver") {
+     "//base",
+     "//chrome/browser/extensions",
+     "//chrome/browser/profiles:profile",
+-    "//chrome/browser/ui",
+     "//chrome/browser/ui/browser_window",
+     "//chrome/browser/ui/side_panel",
+     "//chrome/browser/ui/tabs:impl",
+     "//chrome/browser/ui/views/side_panel",
++    "//chrome/common",
++    "//components/guest_view/browser",
+     "//components/tabs:public",
+     "//content/public/browser",
++    "//content/public/common",
+     "//extensions/browser",
+     "//extensions/common",
+     "//url",
+@@ -367,12 +369,13 @@ source_set("prometheus_extension_page_adapter") {
+     ":prometheus_page_action_history",
+     ":prometheus_page_adapter",
+     "//base",
+-    "//chrome/browser/ui",
++    "//chrome/browser/ui/browser_window",
+     "//chrome/common",
+     "//components/content_extraction/content/browser",
+     "//components/optimization_guide/content/browser",
+     "//components/tabs:public",
+     "//content/public/browser",
++    "//content/public/common",
+     "//extensions/common",
+     "//url",
+   ]
+diff --git a/chrome/browser/prometheus/prometheus_extension_page_adapter.cc b/chrome/browser/prometheus/prometheus_extension_page_adapter.cc
+index c6655183ea..0262f89915 100644
+--- a/chrome/browser/prometheus/prometheus_extension_page_adapter.cc
++++ b/chrome/browser/prometheus/prometheus_extension_page_adapter.cc
+@@ -19,8 +19,9 @@
+ #include "chrome/browser/prometheus/prometheus_page_element_reader.h"
+ #include "chrome/browser/prometheus/prometheus_page_error.h"
+ #include "chrome/browser/prometheus/prometheus_page_snapshot.h"
+-#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/common/prometheus_render_frame.mojom.h"
++#include "chrome/common/webui_url_constants.h"
+ #include "components/content_extraction/content/browser/inner_text.h"
+ #include "components/optimization_guide/content/browser/page_content_proto_util.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -28,6 +29,7 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/url_constants.h"
+ #include "extensions/common/constants.h"
+ #include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+ #include "url/origin.h"
+@@ -146,7 +148,7 @@ PrometheusExtensionPageAdapter::~PrometheusExtensionPageAdapter() {
+ 
+ void PrometheusExtensionPageAdapter::Execute(
+     const AgentRouteRequest& request,
+-    Browser* browser,
++    BrowserWindowInterface* browser,
+     tabs::TabInterface* anchor_tab,
+     const AgentSession& session,
+     CompletionCallback callback) {
+@@ -234,7 +236,7 @@ void PrometheusExtensionPageAdapter::Execute(
+ 
+   SurfaceValidationCallback validation_callback = base::BindRepeating(
+       [](base::WeakPtr<PrometheusExtensionPageAdapter> adapter,
+-         base::WeakPtr<Browser> browser,
++         base::WeakPtr<BrowserWindowInterface> browser,
+          base::WeakPtr<tabs::TabInterface> anchor_tab,
+          std::optional<AgentExtensionSurfaceSelector> selector,
+          std::string extension_id,
+@@ -256,7 +258,7 @@ void PrometheusExtensionPageAdapter::Execute(
+             primary_frame_id, route_name, dispatched_web_contents,
+             dispatched_frame);
+       },
+-      weak_factory_.GetWeakPtr(), browser->AsWeakPtr(), resolved.anchor_tab,
++      weak_factory_.GetWeakPtr(), browser->GetWeakPtr(), resolved.anchor_tab,
+       request.target.extension_surface, resolved.extension_id, resolved.kind,
+       resolved.policy_generation, resolved.primary_frame_id,
+       request.route_name);
+@@ -527,7 +529,10 @@ bool PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
+     const GURL& committed_primary_url) {
+   return has_extension_surface_selector ||
+          (committed_primary_url.is_valid() &&
+-          committed_primary_url.SchemeIs(extensions::kExtensionScheme));
++          (committed_primary_url.SchemeIs(extensions::kExtensionScheme) ||
++           (committed_primary_url.SchemeIs(content::kChromeUIScheme) &&
++            committed_primary_url.host() ==
++                chrome::kChromeUIExtensionsHost)));
+ }
+ 
+ // static
+@@ -680,7 +685,7 @@ void PrometheusExtensionPageAdapter::CompleteWithAudit(
+ 
+ AgentRouteResult
+ PrometheusExtensionPageAdapter::ValidateSurfaceForDispatch(
+-    base::WeakPtr<Browser> browser,
++    base::WeakPtr<BrowserWindowInterface> browser,
+     base::WeakPtr<tabs::TabInterface> anchor_tab,
+     std::optional<AgentExtensionSurfaceSelector> selector,
+     std::string extension_id,
+diff --git a/chrome/browser/prometheus/prometheus_extension_page_adapter.h b/chrome/browser/prometheus/prometheus_extension_page_adapter.h
+index 5f9f7de7de..5eff455e51 100644
+--- a/chrome/browser/prometheus/prometheus_extension_page_adapter.h
++++ b/chrome/browser/prometheus/prometheus_extension_page_adapter.h
+@@ -24,7 +24,7 @@
+ #include "content/public/browser/global_routing_id.h"
+ #include "url/gurl.h"
+ 
+-class Browser;
++class BrowserWindowInterface;
+ 
+ namespace tabs {
+ class TabInterface;
+@@ -107,7 +107,7 @@ class PrometheusExtensionPageAdapter {
+   ~PrometheusExtensionPageAdapter();
+ 
+   void Execute(const AgentRouteRequest& request,
+-               Browser* browser,
++               BrowserWindowInterface* browser,
+                tabs::TabInterface* anchor_tab,
+                const AgentSession& session,
+                CompletionCallback callback);
+@@ -150,7 +150,7 @@ class PrometheusExtensionPageAdapter {
+                                 CompletionCallback callback,
+                                 AgentRouteResult result);
+   AgentRouteResult ValidateSurfaceForDispatch(
+-      base::WeakPtr<Browser> browser,
++      base::WeakPtr<BrowserWindowInterface> browser,
+       base::WeakPtr<tabs::TabInterface> anchor_tab,
+       std::optional<AgentExtensionSurfaceSelector> selector,
+       std::string extension_id,
+diff --git a/chrome/browser/prometheus/prometheus_extension_page_adapter_unittest.cc b/chrome/browser/prometheus/prometheus_extension_page_adapter_unittest.cc
+index d1a63649b0..a6daefd8c8 100644
+--- a/chrome/browser/prometheus/prometheus_extension_page_adapter_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_page_adapter_unittest.cc
+@@ -146,6 +146,14 @@ TEST(PrometheusExtensionAgentAdapterTest,
+       PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
+           false, GURL("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+                       "page.html")));
++  EXPECT_TRUE(
++      PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
++          false,
++          GURL("chrome://extensions/?options="
++               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")));
++  EXPECT_FALSE(
++      PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
++          false, GURL("chrome://about")));
+   EXPECT_TRUE(
+       PrometheusExtensionPageAdapter::ShouldUseExtensionAdapterForTesting(
+           true, GURL("https://example.test/anchor")));
+diff --git a/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc b/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc
+index 7e1b8eb9f4..72442243c9 100644
+--- a/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_surface_browsertest.cc
+@@ -2,37 +2,207 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include "chrome/browser/prometheus/prometheus_extension_surface_resolver.h"
++#include <memory>
++#include <optional>
+ 
++#include "base/test/bind.h"
++#include "base/test/scoped_feature_list.h"
++#include "chrome/browser/extensions/chrome_test_extension_loader.h"
++#include "chrome/browser/prometheus/prometheus_extension_policy_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/prometheus/prometheus_extension_surface_resolver.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/common/webui_url_constants.h"
+ #include "chrome/test/base/in_process_browser_test.h"
++#include "chrome/test/base/ui_test_utils.h"
++#include "components/guest_view/browser/guest_view_base.h"
++#include "components/guest_view/browser/guest_view_manager_delegate.h"
++#include "components/guest_view/browser/test_guest_view_manager.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/content_features.h"
+ #include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "extensions/browser/api/extensions_api_client.h"
++#include "extensions/common/extension.h"
++#include "extensions/test/test_extension_dir.h"
++#include "ui/base/window_open_disposition.h"
+ 
+ namespace prometheus {
++namespace {
++
++class PrometheusExtensionSurfaceBrowserTest : public InProcessBrowserTest {
++ public:
++  PrometheusExtensionSurfaceBrowserTest() {
++    // The resolver currently supports the shipping inner-WebContents guest
++    // architecture. MPArch guests require frame-level targets instead.
++    feature_list_.InitAndDisableFeature(features::kGuestViewMPArch);
++  }
++
++  void SetUpOnMainThread() override {
++    InProcessBrowserTest::SetUpOnMainThread();
++    guest_manager_ = guest_manager_factory_.GetOrCreateTestGuestViewManager(
++        browser()->profile(), extensions::ExtensionsAPIClient::Get()
++                                  ->CreateGuestViewManagerDelegate());
++    ASSERT_TRUE(guest_manager_);
++
++    extension_dir_.WriteManifest(R"({
++      "name": "Prometheus embedded options test",
++      "version": "1.0",
++      "manifest_version": 3,
++      "options_ui": {
++        "page": "options.html",
++        "open_in_tab": false
++      }
++    })");
++    extension_dir_.WriteFile(FILE_PATH_LITERAL("options.html"),
++                             "<!doctype html><title>Options fixture</title>"
++                             "<p id='fixture'>bounded options evidence</p>");
++    extensions::ChromeTestExtensionLoader loader(browser()->profile());
++    extension_ = loader.LoadExtension(extension_dir_.UnpackedPath());
++    ASSERT_TRUE(extension_);
++
++    policy_service_ = PrometheusExtensionPolicyServiceFactory::GetForProfile(
++        browser()->profile());
++    ASSERT_TRUE(policy_service_);
++  }
++
++  void TearDownOnMainThread() override {
++    extension_.reset();
++    policy_service_ = nullptr;
++    guest_manager_ = nullptr;
++    InProcessBrowserTest::TearDownOnMainThread();
++  }
++
++ protected:
++  content::WebContents* NavigateToExtensionsManager(
++      WindowOpenDisposition disposition = WindowOpenDisposition::CURRENT_TAB) {
++    EXPECT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
++        browser(), GURL(chrome::kChromeUIExtensionsURL), disposition,
++        ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
++    return browser()->tab_strip_model()->GetActiveWebContents();
++  }
++
++  guest_view::GuestViewBase* AppendOptionsGuest(content::WebContents* owner) {
++    const size_t expected_count = guest_manager_->num_guests_created() + 1;
++    EXPECT_TRUE(content::ExecJs(
++        owner,
++        content::JsReplace(
++            "(() => {"
++            "  const options = document.createElement('extensionoptions');"
++            "  options.extension = $1;"
++            "  return new Promise(resolve => {"
++            "    options.addEventListener('load', resolve, {once: true});"
++            "    document.body.appendChild(options);"
++            "  });"
++            "})()",
++            extension_->id())));
++    guest_manager_->WaitForNumGuestsCreated(expected_count);
++    guest_view::GuestViewBase* guest =
++        guest_manager_->GetLastGuestViewCreated();
++    EXPECT_TRUE(guest);
++    if (guest) {
++      EXPECT_TRUE(guest_manager_->WaitUntilAttachedAndLoaded(guest));
++    }
++    return guest;
++  }
++
++  base::expected<PrometheusResolvedExtensionSurface, AgentRouteResult> Resolve(
++      content::WebContents* anchor_contents) {
++    PrometheusExtensionSurfaceResolver resolver(policy_service_);
++    return resolver.Resolve(
++        browser(), tabs::TabInterface::GetFromContents(anchor_contents),
++        std::nullopt);
++  }
++
++  raw_ptr<guest_view::TestGuestViewManager> guest_manager_ = nullptr;
++  raw_ptr<PrometheusExtensionPolicyService> policy_service_ = nullptr;
++  scoped_refptr<const extensions::Extension> extension_;
+ 
+-class PrometheusExtensionSurfaceBrowserTest : public InProcessBrowserTest {};
++ private:
++  base::test::ScopedFeatureList feature_list_;
++  guest_view::TestGuestViewManagerFactory guest_manager_factory_;
++  extensions::TestExtensionDir extension_dir_;
++};
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
+-                       VisibleTabContractIsBrowserOwned) {
+-  ASSERT_TRUE(ExtensionSurfaceResolutionContractImplementedForTesting())
+-      << "retained RED: visible extension tabs need browser-owned proof";
++                       UniqueAttachedOptionsGuestResolves) {
++  content::WebContents* manager = NavigateToExtensionsManager();
++  ASSERT_TRUE(manager);
++  guest_view::GuestViewBase* guest = AppendOptionsGuest(manager);
++  ASSERT_TRUE(guest);
++
++  auto resolution = Resolve(manager);
++  ASSERT_TRUE(resolution.has_value()) << resolution.error().message;
++  EXPECT_EQ(extension_->id(), resolution->extension_id);
++  EXPECT_EQ(PrometheusExtensionSurfaceKind::kOptionsGuest, resolution->kind);
++  EXPECT_EQ(guest->GetGuestMainFrame()->GetGlobalId(),
++            resolution->primary_frame_id);
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
++                       MissingAndAmbiguousOptionsGuestsAreDenied) {
++  content::WebContents* manager = NavigateToExtensionsManager();
++  ASSERT_TRUE(manager);
++
++  auto missing = Resolve(manager);
++  ASSERT_FALSE(missing.has_value());
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, missing.error().error_code);
++
++  ASSERT_TRUE(AppendOptionsGuest(manager));
++  ASSERT_TRUE(AppendOptionsGuest(manager));
++  auto ambiguous = Resolve(manager);
++  ASSERT_FALSE(ambiguous.has_value());
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, ambiguous.error().error_code);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
+-                       ShownPopupContractIsBrowserOwned) {
+-  ASSERT_TRUE(ExtensionSurfaceResolutionContractImplementedForTesting())
+-      << "retained RED: extension popups need exact shown-owner proof";
++                       InactiveOptionsOwnerIsDenied) {
++  content::WebContents* manager = NavigateToExtensionsManager();
++  ASSERT_TRUE(manager);
++  ASSERT_TRUE(AppendOptionsGuest(manager));
++  ASSERT_TRUE(
++      NavigateToExtensionsManager(WindowOpenDisposition::NEW_FOREGROUND_TAB));
++
++  auto hidden = Resolve(manager);
++  ASSERT_FALSE(hidden.has_value());
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, hidden.error().error_code);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
+-                       ActiveSidePanelContractIsBrowserOwned) {
+-  ASSERT_TRUE(ExtensionSurfaceResolutionContractImplementedForTesting())
+-      << "retained RED: extension side panels need exact active-entry proof";
++                       GuestOwnedByAnotherManagerIsNotSelected) {
++  content::WebContents* first_manager = NavigateToExtensionsManager();
++  ASSERT_TRUE(first_manager);
++  const int first_index = browser()->tab_strip_model()->active_index();
++
++  content::WebContents* second_manager =
++      NavigateToExtensionsManager(WindowOpenDisposition::NEW_FOREGROUND_TAB);
++  ASSERT_TRUE(second_manager);
++  ASSERT_TRUE(AppendOptionsGuest(second_manager));
++  browser()->tab_strip_model()->ActivateTabAt(first_index);
++
++  auto wrong_owner = Resolve(first_manager);
++  ASSERT_FALSE(wrong_owner.has_value());
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, wrong_owner.error().error_code);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusExtensionSurfaceBrowserTest,
+-                       HiddenContextsRemainDenied) {
+-  ASSERT_TRUE(ExtensionSurfaceResolutionContractImplementedForTesting())
+-      << "retained RED: hidden extension contexts need typed denial proof";
++                       UnattachedOptionsGuestIsDenied) {
++  content::WebContents* manager = NavigateToExtensionsManager();
++  ASSERT_TRUE(manager);
++  std::optional<AgentErrorCode> attach_time_error;
++  guest_manager_->SetWillAttachCallback(
++      base::BindLambdaForTesting([&](guest_view::GuestViewBase*) {
++        auto resolution = Resolve(manager);
++        ASSERT_FALSE(resolution.has_value());
++        attach_time_error = resolution.error().error_code;
++      }));
++
++  ASSERT_TRUE(AppendOptionsGuest(manager));
++  ASSERT_TRUE(attach_time_error.has_value());
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, *attach_time_error);
+ }
+ 
++}  // namespace
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc b/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc
+index 0d297a109d..8f2f73411c 100644
+--- a/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc
++++ b/chrome/browser/prometheus/prometheus_extension_surface_resolver.cc
+@@ -10,7 +10,7 @@
+ 
+ #include "chrome/browser/prometheus/prometheus_extension_policy_service.h"
+ #include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/side_panel/side_panel_entry.h"
+ #include "chrome/browser/ui/side_panel/side_panel_registry.h"
+@@ -19,12 +19,14 @@
+ #include "chrome/browser/ui/views/extensions/extension_popup.h"
+ #include "chrome/browser/ui/views/side_panel/extensions/extension_side_panel_coordinator.h"
+ #include "chrome/browser/ui/views/side_panel/extensions/extension_side_panel_manager.h"
++#include "chrome/common/webui_url_constants.h"
+ #include "components/crx_file/id_util.h"
+ #include "components/guest_view/browser/guest_view_base.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/visibility.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/url_constants.h"
+ #include "extensions/browser/extension_host.h"
+ #include "extensions/browser/extension_host_registry.h"
+ #include "extensions/browser/extension_registry.h"
+@@ -159,13 +161,46 @@ void AddShownSidePanelCandidate(
+ }
+ 
+ std::vector<BrowserOwnedCandidate> SelectCandidates(
+-    Browser* browser,
++    BrowserWindowInterface* browser,
+     tabs::TabInterface* anchor_tab,
+     std::optional<AgentExtensionSurfaceSelector> selector) {
+   std::vector<BrowserOwnedCandidate> candidates;
+   if (!selector.has_value()) {
+     content::WebContents* contents = anchor_tab->GetContents();
+-    if (contents) {
++    const bool is_extensions_manager =
++        contents && contents->GetLastCommittedURL().SchemeIs(
++                        content::kChromeUIScheme) &&
++        contents->GetLastCommittedURL().host() ==
++            chrome::kChromeUIExtensionsHost;
++    if (is_extensions_manager) {
++      if (!anchor_tab->IsActivated() ||
++          anchor_tab->GetBrowserWindowInterface() != browser ||
++          contents->GetVisibility() != content::Visibility::VISIBLE) {
++        return candidates;
++      }
++      for (content::WebContents* inner : contents->GetInnerWebContents()) {
++        content::RenderFrameHost* primary =
++            inner ? inner->GetPrimaryMainFrame() : nullptr;
++        guest_view::GuestViewBase* guest =
++            primary
++                ? guest_view::GuestViewBase::FromRenderFrameHost(primary)
++                : nullptr;
++        if (!guest ||
++            guest->GetViewType() != extensions::ExtensionOptionsGuest::Type ||
++            !guest->attached() || guest->owner_web_contents() != contents ||
++            guest->GetGuestMainFrame() != primary ||
++            inner->GetVisibility() != content::Visibility::VISIBLE) {
++          continue;
++        }
++        candidates.push_back(
++            {.web_contents = inner,
++             .observed_context =
++                 PrometheusExtensionObservedContext::kOptionsGuest,
++             .visible = true,
++             .exact_browser = true,
++             .ui_owned = true});
++      }
++    } else if (contents) {
+       candidates.push_back(
+           {.web_contents = contents,
+            .observed_context = ObservedContextForViewType(
+@@ -226,7 +261,7 @@ PrometheusExtensionSurfaceResolver::~PrometheusExtensionSurfaceResolver() =
+ 
+ base::expected<PrometheusResolvedExtensionSurface, AgentRouteResult>
+ PrometheusExtensionSurfaceResolver::Resolve(
+-    Browser* browser,
++    BrowserWindowInterface* browser,
+     tabs::TabInterface* anchor_tab,
+     std::optional<AgentExtensionSurfaceSelector> selector,
+     std::optional<uint64_t> expected_policy_generation) const {
+@@ -237,7 +272,7 @@ PrometheusExtensionSurfaceResolver::Resolve(
+         "Choose a visible extension surface in the selected browser"));
+   }
+ 
+-  Profile* profile = browser->profile();
++  Profile* profile = browser->GetProfile();
+   PrometheusExtensionSurfaceEvidence evidence;
+   evidence.selector = selector;
+   evidence.expected_policy_generation = expected_policy_generation;
+diff --git a/chrome/browser/prometheus/prometheus_extension_surface_resolver.h b/chrome/browser/prometheus/prometheus_extension_surface_resolver.h
+index 4f7688bc51..95b1acc5f8 100644
+--- a/chrome/browser/prometheus/prometheus_extension_surface_resolver.h
++++ b/chrome/browser/prometheus/prometheus_extension_surface_resolver.h
+@@ -16,7 +16,7 @@
+ #include "chrome/browser/prometheus/prometheus_agent_route.h"
+ #include "content/public/browser/global_routing_id.h"
+ 
+-class Browser;
++class BrowserWindowInterface;
+ 
+ namespace content {
+ class WebContents;
+@@ -123,7 +123,7 @@ class PrometheusExtensionSurfaceResolver {
+   ~PrometheusExtensionSurfaceResolver();
+ 
+   base::expected<PrometheusResolvedExtensionSurface, AgentRouteResult> Resolve(
+-      Browser* browser,
++      BrowserWindowInterface* browser,
+       tabs::TabInterface* anchor_tab,
+       std::optional<AgentExtensionSurfaceSelector> selector,
+       std::optional<uint64_t> expected_policy_generation = std::nullopt) const;
+diff --git a/chrome/browser/ui/views/prometheus/BUILD.gn b/chrome/browser/ui/views/prometheus/BUILD.gn
+index deb412769e..41d4a1e184 100644
+--- a/chrome/browser/ui/views/prometheus/BUILD.gn
++++ b/chrome/browser/ui/views/prometheus/BUILD.gn
+@@ -144,10 +144,12 @@ source_set("browser_tests") {
+     "//chrome/browser/ui/views/toolbar",
+     "//chrome/browser/ui/webui/prometheus",
+     "//chrome/test:test_support",
++    "//components/guest_view/browser:test_support",
+     "//components/optimization_guide/content/browser",
+     "//components/prefs",
+     "//content/public/browser",
+     "//content/test:test_support",
++    "//extensions:test_support",
+     "//net",
+     "//net:test_support",
+     "//services/network:test_support",
+-- 
+2.54.0 (Apple Git-157)
+

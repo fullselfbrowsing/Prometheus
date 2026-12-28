@@ -1,0 +1,203 @@
+From aedef02ca99174383eddecd4760b16e435025afc Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:28:16 -0500
+Subject: [PATCH 27/38] test(18-07): add failing page waiter lifecycle coverage
+
+- require always-async settled, timeout, and missing-target results
+- cover WebContents destruction during a pending wait
+- prove timeout and late monitor callbacks complete exactly once
+---
+ chrome/browser/prometheus/BUILD.gn            |   1 +
+ .../prometheus_page_waiter_unittest.cc        | 168 ++++++++++++++++++
+ 2 files changed, 169 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index f8e6aa27e4..8718c6b189 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -192,6 +192,7 @@ test("prometheus_unittests") {
+     "prometheus_page_adapter_unittest.cc",
+     "prometheus_page_js_executor_unittest.cc",
+     "prometheus_page_snapshot_unittest.cc",
++    "prometheus_page_waiter_unittest.cc",
+     "prometheus_tab_state_unittest.cc",
+     "prometheus_webui_unittest.cc",
+   ]
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc b/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+new file mode 100644
+index 0000000000..2166d3822e
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+@@ -0,0 +1,168 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_waiter.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/test/bind.h"
++#include "base/test/task_environment.h"
++#include "base/time/time.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/test/test_renderer_host.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace prometheus {
++
++namespace {
++
++class PrometheusPageWaiterTest : public content::RenderViewHostTestHarness {
++ public:
++  PrometheusPageWaiterTest()
++      : content::RenderViewHostTestHarness(
++            base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
++};
++
++TEST_F(PrometheusPageWaiterTest, SettledCallbackIsAlwaysAsynchronous) {
++  base::OnceClosure monitor_ready;
++  PrometheusPageWaiter waiter(
++      base::Seconds(8),
++      base::BindLambdaForTesting(
++          [&monitor_ready](content::RenderFrameHost*, content::WebContents*,
++                           base::OnceClosure ready_callback) {
++            monitor_ready = std::move(ready_callback);
++          }));
++
++  int completion_count = 0;
++  std::optional<PrometheusWaitResult> result;
++  waiter.Wait(
++      main_rfh(),
++      base::BindLambdaForTesting(
++          [&completion_count, &result](PrometheusWaitResult wait_result) {
++            ++completion_count;
++            result = wait_result;
++          }));
++
++  ASSERT_TRUE(monitor_ready);
++  std::move(monitor_ready).Run();
++  EXPECT_EQ(0, completion_count);
++
++  task_environment()->RunUntilIdle();
++  ASSERT_TRUE(result.has_value());
++  EXPECT_EQ(1, completion_count);
++  EXPECT_TRUE(result->settled);
++  EXPECT_FALSE(result->timed_out);
++  EXPECT_FALSE(result->target_gone);
++}
++
++TEST_F(PrometheusPageWaiterTest, IndependentTimeoutWinsAndLateReadyIsIgnored) {
++  base::OnceClosure monitor_ready;
++  PrometheusPageWaiter waiter(
++      base::Seconds(8),
++      base::BindLambdaForTesting(
++          [&monitor_ready](content::RenderFrameHost*, content::WebContents*,
++                           base::OnceClosure ready_callback) {
++            monitor_ready = std::move(ready_callback);
++          }));
++
++  int completion_count = 0;
++  std::optional<PrometheusWaitResult> result;
++  waiter.Wait(
++      main_rfh(),
++      base::BindLambdaForTesting(
++          [&completion_count, &result](PrometheusWaitResult wait_result) {
++            ++completion_count;
++            result = wait_result;
++          }));
++
++  task_environment()->FastForwardBy(base::Seconds(7));
++  EXPECT_EQ(0, completion_count);
++  task_environment()->FastForwardBy(base::Seconds(1));
++
++  ASSERT_TRUE(result.has_value());
++  EXPECT_EQ(1, completion_count);
++  EXPECT_FALSE(result->settled);
++  EXPECT_TRUE(result->timed_out);
++  EXPECT_FALSE(result->target_gone);
++
++  ASSERT_TRUE(monitor_ready);
++  std::move(monitor_ready).Run();
++  task_environment()->RunUntilIdle();
++  EXPECT_EQ(1, completion_count);
++}
++
++TEST_F(PrometheusPageWaiterTest, MissingTargetCompletesAsynchronously) {
++  bool monitor_started = false;
++  PrometheusPageWaiter waiter(
++      base::Seconds(8),
++      base::BindLambdaForTesting(
++          [&monitor_started](content::RenderFrameHost*, content::WebContents*,
++                             base::OnceClosure) {
++            monitor_started = true;
++          }));
++
++  int completion_count = 0;
++  std::optional<PrometheusWaitResult> result;
++  waiter.Wait(
++      nullptr,
++      base::BindLambdaForTesting(
++          [&completion_count, &result](PrometheusWaitResult wait_result) {
++            ++completion_count;
++            result = wait_result;
++          }));
++
++  EXPECT_EQ(0, completion_count);
++  EXPECT_FALSE(monitor_started);
++  task_environment()->RunUntilIdle();
++
++  ASSERT_TRUE(result.has_value());
++  EXPECT_EQ(1, completion_count);
++  EXPECT_FALSE(result->settled);
++  EXPECT_FALSE(result->timed_out);
++  EXPECT_TRUE(result->target_gone);
++}
++
++TEST_F(PrometheusPageWaiterTest,
++       TargetDestroyedDuringWaitCompletesExactlyOnce) {
++  base::OnceClosure monitor_ready;
++  PrometheusPageWaiter waiter(
++      base::Seconds(8),
++      base::BindLambdaForTesting(
++          [&monitor_ready](content::RenderFrameHost*, content::WebContents*,
++                           base::OnceClosure ready_callback) {
++            monitor_ready = std::move(ready_callback);
++          }));
++
++  int completion_count = 0;
++  std::optional<PrometheusWaitResult> result;
++  waiter.Wait(
++      main_rfh(),
++      base::BindLambdaForTesting(
++          [&completion_count, &result](PrometheusWaitResult wait_result) {
++            ++completion_count;
++            result = wait_result;
++          }));
++
++  DeleteContents();
++  EXPECT_EQ(0, completion_count);
++  task_environment()->RunUntilIdle();
++
++  ASSERT_TRUE(result.has_value());
++  EXPECT_EQ(1, completion_count);
++  EXPECT_FALSE(result->settled);
++  EXPECT_FALSE(result->timed_out);
++  EXPECT_TRUE(result->target_gone);
++
++  ASSERT_TRUE(monitor_ready);
++  std::move(monitor_ready).Run();
++  task_environment()->FastForwardBy(base::Seconds(8));
++  EXPECT_EQ(1, completion_count);
++}
++
++}  // namespace
++
++}  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

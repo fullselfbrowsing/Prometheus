@@ -1,0 +1,1240 @@
+From 4f0e1897e6fc731e41b70de78a1a24267eeb2526 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 10:09:59 -0500
+Subject: [PATCH 33/38] feat(18-08): orchestrate verified browser page actions
+
+- fresh-resolve exact action documents before renderer IPC
+- retain concurrent operations across Mojo and waiter callbacks
+- build bounded content-free JSON reports and honest fallbacks
+---
+ chrome/browser/prometheus/BUILD.gn            |   8 +-
+ .../prometheus_page_action_dispatcher.cc      | 662 ++++++++++++++++++
+ .../prometheus_page_action_dispatcher.h       | 139 ++++
+ ...metheus_page_action_dispatcher_unittest.cc | 105 ++-
+ .../prometheus/prometheus_page_snapshot.cc    |  98 ++-
+ .../prometheus/prometheus_page_snapshot.h     |  12 +
+ 6 files changed, 990 insertions(+), 34 deletions(-)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_action_dispatcher.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_action_dispatcher.h
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index d8e9a28b16..1af82cd7d0 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -127,6 +127,8 @@ source_set("prometheus_agent_session") {
+ 
+ source_set("prometheus_page_adapter") {
+   sources = [
++    "prometheus_page_action_dispatcher.cc",
++    "prometheus_page_action_dispatcher.h",
+     "prometheus_page_adapter.cc",
+     "prometheus_page_adapter.h",
+     "prometheus_page_error.cc",
+@@ -140,6 +142,8 @@ source_set("prometheus_page_adapter") {
+   deps = [
+     ":prometheus_agent_route",
+     ":prometheus_agent_session",
++    ":prometheus_page_action_history",
++    ":prometheus_page_waiter",
+     "//base",
+     "//chrome/common:mojo_bindings",
+     "//components/content_extraction/content/browser",
+@@ -211,9 +215,9 @@ test("prometheus_unittests") {
+     "prometheus_chrome_mode_unittest.cc",
+     "prometheus_color_mixer_unittest.cc",
+     "prometheus_css_emission_unittest.cc",
+-    "prometheus_page_adapter_unittest.cc",
+     "prometheus_page_action_dispatcher_unittest.cc",
+     "prometheus_page_action_history_unittest.cc",
++    "prometheus_page_adapter_unittest.cc",
+     "prometheus_page_js_executor_unittest.cc",
+     "prometheus_page_snapshot_unittest.cc",
+     "prometheus_page_waiter_unittest.cc",
+@@ -234,8 +238,8 @@ test("prometheus_unittests") {
+     ":prometheus_agent_tab_data",
+     ":prometheus_ask_fsb_handoff",
+     ":prometheus_chrome_mode",
+-    ":prometheus_page_adapter",
+     ":prometheus_page_action_history",
++    ":prometheus_page_adapter",
+     ":prometheus_page_waiter",
+     ":prometheus_tab_state",
+     "//base",
+diff --git a/chrome/browser/prometheus/prometheus_page_action_dispatcher.cc b/chrome/browser/prometheus/prometheus_page_action_dispatcher.cc
+new file mode 100644
+index 0000000000..2ef0df5206
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_action_dispatcher.cc
+@@ -0,0 +1,662 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_action_dispatcher.h"
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++#include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "components/optimization_guide/content/browser/page_content_proto_util.h"
++#include "components/optimization_guide/proto/features/common_quality_data.pb.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "services/network/public/mojom/web_sandbox_flags.mojom.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
++#include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
++#include "url/origin.h"
++
++namespace prometheus {
++
++namespace {
++
++constexpr size_t kMaxElementRefBytes = 4096;
++constexpr size_t kMaxTextBytes = 20000;
++constexpr size_t kMaxOptionValueBytes = 4096;
++constexpr size_t kMaxSelectorBytes = 4096;
++constexpr size_t kMaxAccessibleNameBytes = 4096;
++constexpr size_t kMaxKeyBytes = 128;
++constexpr size_t kMaxFingerprintBytes = 512;
++constexpr size_t kMaxFallbackNodes = 2048;
++constexpr size_t kMaxReportRefBytes = 512;
++constexpr size_t kMaxNavigationUrlBytes = 4096;
++constexpr size_t kMaxChangeReportBytes = 8192;
++
++bool IsNormalPageUrl(const GURL& url) {
++  return url.is_valid() && url.SchemeIsHTTPOrHTTPS();
++}
++
++AgentRouteResult InvalidActionInput(std::string message) {
++  return InvalidPageInput(std::move(message),
++                          "Provide a bounded page action request and retry");
++}
++
++AgentRouteResult InvalidFallbackTarget() {
++  return AgentRouteResult::Failure(
++      AgentErrorCode::kInvalidTarget,
++      "No unique element matched the selector or accessible name",
++      "Request a fresh snapshot and provide one exact unique target");
++}
++
++void SetPageReport(
++    AgentRouteResult* result,
++    std::string changed_state,
++    const std::string& resolved_ref,
++    bool verification_succeeded,
++    bool value_changed,
++    std::optional<GURL> navigation_url = std::nullopt,
++    std::optional<std::string> navigation_status = std::nullopt) {
++  AgentPageResult page_result;
++  page_result.verification_succeeded = verification_succeeded;
++  page_result.change_report_json =
++      PrometheusPageActionDispatcher::BuildChangeReportForTesting(
++          std::move(changed_state), resolved_ref, verification_succeeded,
++          value_changed, std::move(navigation_url),
++          std::move(navigation_status));
++  result->page_result = std::move(page_result);
++}
++
++}  // namespace
++
++PrometheusPageActionDispatcher::PrometheusPageActionDispatcher(
++    AgentRouteName route_name,
++    chrome::mojom::PrometheusActionKind kind,
++    content::WebContents* web_contents,
++    content::RenderFrameHost* requested_frame,
++    AgentPageActionRequest action_request,
++    HistoryCheckCallback history_check_callback,
++    CompletionCallback completion_callback,
++    base::OnceClosure finished_callback)
++    : route_name_(route_name),
++      kind_(kind),
++      action_request_(std::move(action_request)),
++      initial_url_(web_contents ? web_contents->GetLastCommittedURL() : GURL()),
++      history_check_callback_(std::move(history_check_callback)),
++      completion_callback_(std::move(completion_callback)),
++      finished_callback_(std::move(finished_callback)) {
++  if (web_contents) {
++    web_contents_ = web_contents->GetWeakPtr();
++  }
++  if (requested_frame) {
++    requested_document_ = requested_frame->GetWeakDocumentPtr();
++  }
++}
++
++PrometheusPageActionDispatcher::~PrometheusPageActionDispatcher() = default;
++
++void PrometheusPageActionDispatcher::Execute() {
++  AgentRouteResult validation = ValidateRequest(kind_, action_request_);
++  if (!validation.ok) {
++    Complete(std::move(validation));
++    return;
++  }
++
++  content::WebContents* web_contents = web_contents_.get();
++  if (!web_contents || web_contents->IsBeingDestroyed() ||
++      !requested_document_.AsRenderFrameHostIfValid()) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++
++  auto options = optimization_guide::ActionableAIPageContentOptions(
++      /*on_critical_path=*/true);
++  options->include_same_site_only = true;
++  optimization_guide::GetAIPageContent(
++      web_contents, std::move(options),
++      base::BindOnce(&PrometheusPageActionDispatcher::OnPageContentReady,
++                     base::RetainedRef(this)));
++}
++
++void PrometheusPageActionDispatcher::Cancel(AgentRouteResult result) {
++  Complete(std::move(result));
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::ValidateRequestForTesting(
++    chrome::mojom::PrometheusActionKind kind,
++    const AgentPageActionRequest& request) {
++  return ValidateRequest(kind, request);
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::ResolveFallbackForTesting(
++    const std::vector<PrometheusSnapshotNode>& nodes,
++    const AgentElementTarget& target,
++    std::string* resolved_ref) {
++  return ResolveFallback(nodes, target, resolved_ref);
++}
++
++// static
++std::string PrometheusPageActionDispatcher::BuildChangeReportForTesting(
++    std::string changed_state,
++    std::string target_ref,
++    bool verification_succeeded,
++    bool value_changed,
++    std::optional<GURL> navigation_url,
++    std::optional<std::string> navigation_status) {
++  return BuildChangeReport(
++      std::move(changed_state), std::move(target_ref), verification_succeeded,
++      value_changed, std::move(navigation_url), std::move(navigation_status));
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::BuildWaitResultForTesting(
++    chrome::mojom::PrometheusActionKind kind,
++    const std::string& resolved_ref,
++    bool value_changed,
++    PrometheusWaitResult wait_result,
++    const GURL& before_url,
++    const GURL& after_url) {
++  if (wait_result.target_gone) {
++    AgentRouteResult result =
++        StaleFrame("Target page disappeared during action verification",
++                   "Request a fresh snapshot and retry the action");
++    result.changed_state = {"stale_target"};
++    SetPageReport(&result, "stale_target", resolved_ref,
++                  /*verification_succeeded=*/false, value_changed);
++    return result;
++  }
++  if (wait_result.timed_out) {
++    AgentRouteResult result = VerificationFailed(
++        "Page action verification timed out",
++        "Inspect the current page state before retrying the action");
++    result.changed_state = {"verification_timeout"};
++    SetPageReport(&result, "verification_timeout", resolved_ref,
++                  /*verification_succeeded=*/false, value_changed);
++    return result;
++  }
++  if (!wait_result.settled) {
++    AgentRouteResult result = VerificationFailed(
++        "Page action did not reach a verified state",
++        "Inspect the current page state before retrying the action");
++    result.changed_state = {"verification_failed"};
++    SetPageReport(&result, "verification_failed", resolved_ref,
++                  /*verification_succeeded=*/false, value_changed);
++    return result;
++  }
++
++  const std::string changed_state = ChangedStateForKind(kind);
++  AgentRouteResult result = AgentRouteResult::Success({changed_state});
++  std::optional<GURL> navigation_url;
++  std::optional<std::string> navigation_status;
++  if (kind == chrome::mojom::PrometheusActionKind::kClick &&
++      after_url.is_valid() && after_url != before_url) {
++    navigation_url = after_url;
++    navigation_status = "committed";
++  }
++  SetPageReport(&result, changed_state, resolved_ref,
++                /*verification_succeeded=*/true, value_changed,
++                std::move(navigation_url), std::move(navigation_status));
++  return result;
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::ValidateRequest(
++    chrome::mojom::PrometheusActionKind kind,
++    const AgentPageActionRequest& request) {
++  const size_t target_count =
++      static_cast<size_t>(request.element.element_ref.has_value()) +
++      static_cast<size_t>(request.element.selector.has_value()) +
++      static_cast<size_t>(request.element.accessible_name.has_value());
++  if (target_count != 1u) {
++    return InvalidActionInput(
++        "Page actions require exactly one ref, selector, or accessible name");
++  }
++  if (request.element.element_ref.has_value() &&
++      (request.element.element_ref->empty() ||
++       request.element.element_ref->size() > kMaxElementRefBytes)) {
++    return InvalidActionInput("Element ref exceeds the 4096 byte limit");
++  }
++  if (request.element.selector.has_value() &&
++      (request.element.selector->empty() ||
++       request.element.selector->size() > kMaxSelectorBytes)) {
++    return InvalidActionInput("Selector exceeds the 4096 byte limit");
++  }
++  if (request.element.accessible_name.has_value() &&
++      (request.element.accessible_name->empty() ||
++       request.element.accessible_name->size() > kMaxAccessibleNameBytes)) {
++    return InvalidActionInput("Accessible name exceeds the 4096 byte limit");
++  }
++  if (request.text.has_value() && request.text->size() > kMaxTextBytes) {
++    return InvalidActionInput("Action text exceeds the 20000 byte limit");
++  }
++  if (request.option_value.has_value() &&
++      request.option_value->size() > kMaxOptionValueBytes) {
++    return InvalidActionInput("Option value exceeds the 4096 byte limit");
++  }
++  if (request.key.has_value() && request.key->size() > kMaxKeyBytes) {
++    return InvalidActionInput("Key exceeds the 128 byte limit");
++  }
++  if (kind == chrome::mojom::PrometheusActionKind::kTypeText &&
++      !request.text.has_value()) {
++    return InvalidActionInput("type_text requires a text value");
++  }
++  if (kind == chrome::mojom::PrometheusActionKind::kSelectOption &&
++      !request.option_value.has_value()) {
++    return InvalidActionInput("select_option requires an option value");
++  }
++  if (kind == chrome::mojom::PrometheusActionKind::kPressKey &&
++      (!request.key.has_value() || request.key->empty())) {
++    return InvalidActionInput("press_key requires a non-empty key");
++  }
++  return AgentRouteResult::Success({});
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::ResolveFallback(
++    const std::vector<PrometheusSnapshotNode>& nodes,
++    const AgentElementTarget& target,
++    std::string* resolved_ref) {
++  if (!resolved_ref || target.element_ref.has_value() ||
++      (target.selector.has_value() == target.accessible_name.has_value())) {
++    return InvalidFallbackTarget();
++  }
++
++  const bool use_selector = target.selector.has_value();
++  const std::string& requested =
++      use_selector ? *target.selector : *target.accessible_name;
++  const PrometheusSnapshotNode* match = nullptr;
++  size_t match_count = 0;
++  for (const PrometheusSnapshotNode& node : nodes) {
++    const std::string& candidate =
++        use_selector ? node.selector_hint : node.name;
++    if (candidate != requested) {
++      continue;
++    }
++    ++match_count;
++    match = &node;
++  }
++  if (match_count != 1u || !match || match->ref.empty()) {
++    return InvalidFallbackTarget();
++  }
++  *resolved_ref = match->ref;
++  return AgentRouteResult::Success({});
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::ValidateExactActionFrame(
++    content::WebContents* web_contents,
++    const content::WeakDocumentPtr& requested_document,
++    content::RenderFrameHost* resolved_frame) {
++  content::RenderFrameHost* requested_frame =
++      requested_document.AsRenderFrameHostIfValid();
++  if (!web_contents || web_contents->IsBeingDestroyed() ||
++      web_contents->IsCrashed() || !requested_frame || !resolved_frame ||
++      requested_frame != resolved_frame) {
++    return StaleFrame(
++        "The fresh snapshot target does not match the requested document",
++        "Request a fresh snapshot and retry against the same frame");
++  }
++  if (content::WebContents::FromRenderFrameHost(resolved_frame) !=
++      web_contents) {
++    return FrameRestricted(
++        "The resolved action document is outside the authorized page",
++        "Choose a target inside the owned tab");
++  }
++  if (!resolved_frame->IsActive() || !resolved_frame->IsRenderFrameLive()) {
++    return StaleFrame("The resolved action document is not active and live",
++                      "Request a fresh snapshot and retry");
++  }
++  if (!resolved_frame->GetPage().IsPrimary() ||
++      web_contents->IsPrerenderedFrame(resolved_frame->GetFrameTreeNodeId())) {
++    return FrameRestricted(
++        "Actions are restricted to the current primary page",
++        "Wait for the page to activate and request a fresh snapshot");
++  }
++  if (resolved_frame->IsFencedFrameRoot() ||
++      resolved_frame->IsNestedWithinFencedFrame()) {
++    return FrameRestricted("Fenced frame actions are restricted",
++                           "Choose an unrestricted frame");
++  }
++  if (resolved_frame->IsSandboxed(network::mojom::WebSandboxFlags::kAll)) {
++    return FrameRestricted("Sandboxed frame actions are restricted",
++                           "Choose an unrestricted frame");
++  }
++  content::RenderFrameHost* primary_frame = web_contents->GetPrimaryMainFrame();
++  if (!primary_frame || resolved_frame->GetMainFrame() != primary_frame) {
++    return FrameRestricted(
++        "The resolved action document is outside the primary frame tree",
++        "Request a target from the current primary page");
++  }
++  if (resolved_frame != primary_frame &&
++      !primary_frame->GetLastCommittedOrigin().IsSameOriginWith(
++          resolved_frame->GetLastCommittedOrigin())) {
++    return FrameRestricted("Cross-origin child frame actions are restricted",
++                           "Choose the primary frame or a same-origin child");
++  }
++  if (!IsNormalPageUrl(resolved_frame->GetLastCommittedURL())) {
++    return PermissionBlocked(
++        "Page actions are blocked on internal or non-web URLs",
++        "Navigate the owned tab to a normal http or https page and retry");
++  }
++  return AgentRouteResult::Success({});
++}
++
++// static
++AgentRouteResult PrometheusPageActionDispatcher::ValidateWaitFrame(
++    content::WebContents* web_contents,
++    content::RenderFrameHost* frame) {
++  if (!web_contents || web_contents->IsBeingDestroyed() ||
++      web_contents->IsCrashed() || !frame || !frame->IsActive() ||
++      !frame->IsRenderFrameLive() || !frame->GetPage().IsPrimary()) {
++    return StaleFrame("The action target became stale before verification",
++                      "Request a fresh snapshot and retry");
++  }
++  if (content::WebContents::FromRenderFrameHost(frame) != web_contents ||
++      frame->IsFencedFrameRoot() || frame->IsNestedWithinFencedFrame() ||
++      frame->IsSandboxed(network::mojom::WebSandboxFlags::kAll) ||
++      web_contents->IsPrerenderedFrame(frame->GetFrameTreeNodeId())) {
++    return FrameRestricted("The action verification frame is restricted",
++                           "Choose a current unrestricted page target");
++  }
++  content::RenderFrameHost* primary_frame = web_contents->GetPrimaryMainFrame();
++  if (!primary_frame || frame->GetMainFrame() != primary_frame ||
++      !IsNormalPageUrl(frame->GetLastCommittedURL())) {
++    return StaleFrame("The action verification target is no longer current",
++                      "Request a fresh snapshot and retry");
++  }
++  if (frame != primary_frame &&
++      !primary_frame->GetLastCommittedOrigin().IsSameOriginWith(
++          frame->GetLastCommittedOrigin())) {
++    return FrameRestricted("Cross-origin child frame actions are restricted",
++                           "Choose the primary frame or a same-origin child");
++  }
++  return AgentRouteResult::Success({});
++}
++
++// static
++std::string PrometheusPageActionDispatcher::ChangedStateForKind(
++    chrome::mojom::PrometheusActionKind kind) {
++  switch (kind) {
++    case chrome::mojom::PrometheusActionKind::kClick:
++      return "element_clicked";
++    case chrome::mojom::PrometheusActionKind::kHover:
++      return "hovered";
++    case chrome::mojom::PrometheusActionKind::kTypeText:
++      return "text_typed";
++    case chrome::mojom::PrometheusActionKind::kClear:
++      return "input_cleared";
++    case chrome::mojom::PrometheusActionKind::kSelectOption:
++      return "option_selected";
++    case chrome::mojom::PrometheusActionKind::kScroll:
++      return "scrolled";
++    case chrome::mojom::PrometheusActionKind::kPressKey:
++      return "key_pressed";
++    case chrome::mojom::PrometheusActionKind::kUnknown:
++      return "verification_failed";
++  }
++  return "verification_failed";
++}
++
++// static
++std::string PrometheusPageActionDispatcher::BuildChangeReport(
++    std::string changed_state,
++    std::string target_ref,
++    bool verification_succeeded,
++    bool value_changed,
++    std::optional<GURL> navigation_url,
++    std::optional<std::string> navigation_status) {
++  target_ref =
++      std::string(base::TruncateUTF8ToByteSize(target_ref, kMaxReportRefBytes));
++  base::DictValue report;
++  report.Set("changed_state", std::move(changed_state));
++  report.Set("target_ref", std::move(target_ref));
++  report.Set("verification_succeeded", verification_succeeded);
++  report.Set("value_changed", value_changed);
++  if (navigation_url.has_value() && navigation_url->is_valid() &&
++      navigation_url->spec().size() <= kMaxNavigationUrlBytes &&
++      navigation_status.has_value()) {
++    report.Set("navigation_url", navigation_url->spec());
++    report.Set("navigation_status", std::move(*navigation_status));
++  }
++
++  std::string json = base::WriteJson(report).value_or("{}");
++  if (json.size() > kMaxChangeReportBytes) {
++    report.Remove("navigation_url");
++    report.Remove("navigation_status");
++    json = base::WriteJson(report).value_or("{}");
++  }
++  return json;
++}
++
++void PrometheusPageActionDispatcher::OnPageContentReady(
++    optimization_guide::AIPageContentResultOrError page_content_result) {
++  if (completed_) {
++    return;
++  }
++  content::WebContents* web_contents = web_contents_.get();
++  if (!web_contents || !page_content_result.has_value()) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++
++  const optimization_guide::proto::AnnotatedPageContent& page_content =
++      page_content_result.value().proto;
++  if (!page_content.has_main_frame_data() ||
++      !page_content.main_frame_data().has_document_identifier()) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++
++  std::string resolved_ref;
++  if (action_request_.element.element_ref.has_value()) {
++    resolved_ref = *action_request_.element.element_ref;
++  } else {
++    bool truncated = false;
++    size_t omitted_count = 0;
++    std::vector<PrometheusSnapshotNode> nodes = BuildSnapshotNodes(
++        page_content,
++        page_content.main_frame_data().document_identifier().serialized_token(),
++        /*compact=*/false, kMaxFallbackNodes, &truncated, &omitted_count);
++    if (truncated) {
++      Complete(InvalidFallbackTarget());
++      return;
++    }
++    AgentRouteResult fallback =
++        ResolveFallback(nodes, action_request_.element, &resolved_ref);
++    if (!fallback.ok) {
++      Complete(std::move(fallback));
++      return;
++    }
++  }
++
++  optimization_guide::proto::DocumentIdentifier document_identifier;
++  if (!ResolveSnapshotNodeRef(page_content, resolved_ref,
++                              &document_identifier)) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++  content::RenderFrameHost* resolved_frame =
++      optimization_guide::GetRenderFrameForDocumentIdentifier(
++          *web_contents, document_identifier.serialized_token());
++  AgentRouteResult frame_result = ValidateExactActionFrame(
++      web_contents, requested_document_, resolved_frame);
++  if (!frame_result.ok) {
++    Complete(std::move(frame_result));
++    return;
++  }
++
++  resolved_ref_ = std::move(resolved_ref);
++  const std::string fingerprint =
++      base::StrCat({AgentRouteNameToString(route_name_), ":", resolved_ref_});
++  if (fingerprint.size() > kMaxFingerprintBytes) {
++    Complete(InvalidActionInput(
++        "Resolved action fingerprint exceeds the 512 byte limit"));
++    return;
++  }
++  if (!history_check_callback_ || history_check_callback_.IsCancelled()) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++  std::optional<bool> is_repeated =
++      std::move(history_check_callback_).Run(fingerprint);
++  if (!is_repeated.has_value()) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++  if (*is_repeated) {
++    AgentRouteResult repeated_result = RepeatedAction(
++        "Identical action repeated three or more times",
++        "Try a different target or inspect the current page state");
++    repeated_result.changed_state = {"stuck_action_detected"};
++    SetPageReport(&repeated_result, "stuck_action_detected", resolved_ref_,
++                  /*verification_succeeded=*/false,
++                  /*value_changed=*/false);
++    Complete(std::move(repeated_result));
++    return;
++  }
++
++  // Re-resolve and re-run the full policy after the history check so the
++  // exact browser-authorized document is current immediately before binding.
++  resolved_frame = optimization_guide::GetRenderFrameForDocumentIdentifier(
++      *web_contents, document_identifier.serialized_token());
++  frame_result = ValidateExactActionFrame(web_contents, requested_document_,
++                                          resolved_frame);
++  if (!frame_result.ok) {
++    Complete(std::move(frame_result));
++    return;
++  }
++
++  resolved_frame->GetRemoteAssociatedInterfaces()->GetInterface(&remote_);
++  remote_.set_disconnect_handler(
++      base::BindOnce(&PrometheusPageActionDispatcher::OnMojoDisconnected,
++                     base::RetainedRef(this)));
++  remote_->PerformAction(
++      kind_, resolved_ref_, action_request_.text.value_or(std::string()),
++      action_request_.key.value_or(std::string()),
++      action_request_.option_value.value_or(std::string()),
++      action_request_.scroll_delta_x.value_or(0),
++      action_request_.scroll_delta_y.value_or(0),
++      base::BindOnce(&PrometheusPageActionDispatcher::OnActionPerformed,
++                     base::RetainedRef(this)));
++}
++
++void PrometheusPageActionDispatcher::OnActionPerformed(
++    chrome::mojom::PrometheusActionResultPtr action_result) {
++  if (completed_) {
++    return;
++  }
++  if (remote_.is_bound()) {
++    remote_.set_disconnect_handler(base::OnceClosure());
++  }
++  remote_.reset();
++  if (!action_result || !action_result->ok) {
++    Complete(RendererFailureResult());
++    return;
++  }
++  value_changed_ = action_result->value_changed;
++
++  content::WebContents* web_contents = web_contents_.get();
++  if (!web_contents) {
++    Complete(StaleTargetResult("stale_target"));
++    return;
++  }
++  content::RenderFrameHost* wait_frame =
++      requested_document_.AsRenderFrameHostIfValid();
++  if (!wait_frame && kind_ == chrome::mojom::PrometheusActionKind::kClick) {
++    wait_frame = web_contents->GetPrimaryMainFrame();
++  }
++  AgentRouteResult frame_result = ValidateWaitFrame(web_contents, wait_frame);
++  if (!frame_result.ok) {
++    Complete(std::move(frame_result));
++    return;
++  }
++
++  waiter_ = std::make_unique<PrometheusPageWaiter>();
++  waiter_->Wait(wait_frame,
++                base::BindOnce(&PrometheusPageActionDispatcher::OnWaitComplete,
++                               base::RetainedRef(this)));
++}
++
++void PrometheusPageActionDispatcher::OnMojoDisconnected() {
++  if (completed_) {
++    return;
++  }
++  Complete(StaleTargetResult("stale_target"));
++}
++
++void PrometheusPageActionDispatcher::OnWaitComplete(
++    PrometheusWaitResult wait_result) {
++  waiter_.reset();
++  if (completed_) {
++    return;
++  }
++  content::WebContents* web_contents = web_contents_.get();
++  const GURL after_url =
++      web_contents ? web_contents->GetLastCommittedURL() : GURL();
++  if (!web_contents) {
++    wait_result.target_gone = true;
++  }
++  Complete(BuildWaitResultForTesting(kind_, resolved_ref_, value_changed_,
++                                     wait_result, initial_url_, after_url));
++}
++
++void PrometheusPageActionDispatcher::Complete(AgentRouteResult result) {
++  if (completed_) {
++    return;
++  }
++  scoped_refptr<PrometheusPageActionDispatcher> keep_alive(this);
++  completed_ = true;
++  if (remote_.is_bound()) {
++    remote_.set_disconnect_handler(base::OnceClosure());
++  }
++  remote_.reset();
++  waiter_.reset();
++  history_check_callback_.Reset();
++
++  CompletionCallback completion_callback = std::move(completion_callback_);
++  base::OnceClosure finished_callback = std::move(finished_callback_);
++  if (completion_callback) {
++    std::move(completion_callback).Run(std::move(result));
++  }
++  if (finished_callback) {
++    std::move(finished_callback).Run();
++  }
++}
++
++AgentRouteResult PrometheusPageActionDispatcher::StaleTargetResult(
++    std::string changed_state) const {
++  AgentRouteResult result =
++      StaleFrame("The action target became stale before completion",
++                 "Request a fresh snapshot and retry the action");
++  if (!resolved_ref_.empty()) {
++    result.changed_state = {changed_state};
++    SetPageReport(&result, std::move(changed_state), resolved_ref_,
++                  /*verification_succeeded=*/false, value_changed_);
++  }
++  return result;
++}
++
++AgentRouteResult PrometheusPageActionDispatcher::RendererFailureResult() const {
++  AgentRouteResult result = VerificationFailed(
++      "The renderer could not verify the requested page action",
++      "Request a fresh snapshot and verify that the target is actionable");
++  result.changed_state = {"verification_failed"};
++  SetPageReport(&result, "verification_failed", resolved_ref_,
++                /*verification_succeeded=*/false,
++                /*value_changed=*/false);
++  return result;
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_action_dispatcher.h b/chrome/browser/prometheus/prometheus_page_action_dispatcher.h
+new file mode 100644
+index 0000000000..6dac7b8287
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_action_dispatcher.h
+@@ -0,0 +1,139 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ACTION_DISPATCHER_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ACTION_DISPATCHER_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/ref_counted.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/prometheus/prometheus_agent_route.h"
++#include "chrome/browser/prometheus/prometheus_page_snapshot.h"
++#include "chrome/browser/prometheus/prometheus_page_waiter.h"
++#include "chrome/common/prometheus_render_frame.mojom.h"
++#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
++#include "content/public/browser/weak_document_ptr.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++#include "url/gurl.h"
++
++namespace content {
++class RenderFrameHost;
++class WebContents;
++}  // namespace content
++
++namespace prometheus {
++
++class PrometheusPageActionDispatcherTestPeer;
++
++// Owns one asynchronous browser action from fresh APC extraction through
++// renderer dispatch and post-action verification. The adapter retains each
++// operation until its exactly-once completion callback runs.
++class PrometheusPageActionDispatcher
++    : public base::RefCounted<PrometheusPageActionDispatcher> {
++ public:
++  using CompletionCallback = base::OnceCallback<void(AgentRouteResult)>;
++  using HistoryCheckCallback =
++      base::OnceCallback<std::optional<bool>(std::string)>;
++
++  PrometheusPageActionDispatcher(AgentRouteName route_name,
++                                 chrome::mojom::PrometheusActionKind kind,
++                                 content::WebContents* web_contents,
++                                 content::RenderFrameHost* requested_frame,
++                                 AgentPageActionRequest action_request,
++                                 HistoryCheckCallback history_check_callback,
++                                 CompletionCallback completion_callback,
++                                 base::OnceClosure finished_callback);
++  PrometheusPageActionDispatcher(const PrometheusPageActionDispatcher&) =
++      delete;
++  PrometheusPageActionDispatcher& operator=(
++      const PrometheusPageActionDispatcher&) = delete;
++
++  void Execute();
++  void Cancel(AgentRouteResult result);
++
++  static AgentRouteResult ValidateRequestForTesting(
++      chrome::mojom::PrometheusActionKind kind,
++      const AgentPageActionRequest& request);
++  static AgentRouteResult ResolveFallbackForTesting(
++      const std::vector<PrometheusSnapshotNode>& nodes,
++      const AgentElementTarget& target,
++      std::string* resolved_ref);
++  static std::string BuildChangeReportForTesting(
++      std::string changed_state,
++      std::string target_ref,
++      bool verification_succeeded,
++      bool value_changed,
++      std::optional<GURL> navigation_url,
++      std::optional<std::string> navigation_status);
++  static AgentRouteResult BuildWaitResultForTesting(
++      chrome::mojom::PrometheusActionKind kind,
++      const std::string& resolved_ref,
++      bool value_changed,
++      PrometheusWaitResult wait_result,
++      const GURL& before_url,
++      const GURL& after_url);
++
++ private:
++  friend class base::RefCounted<PrometheusPageActionDispatcher>;
++  friend class PrometheusPageActionDispatcherTestPeer;
++
++  ~PrometheusPageActionDispatcher();
++
++  static AgentRouteResult ValidateRequest(
++      chrome::mojom::PrometheusActionKind kind,
++      const AgentPageActionRequest& request);
++  static AgentRouteResult ResolveFallback(
++      const std::vector<PrometheusSnapshotNode>& nodes,
++      const AgentElementTarget& target,
++      std::string* resolved_ref);
++  static AgentRouteResult ValidateExactActionFrame(
++      content::WebContents* web_contents,
++      const content::WeakDocumentPtr& requested_document,
++      content::RenderFrameHost* resolved_frame);
++  static AgentRouteResult ValidateWaitFrame(content::WebContents* web_contents,
++                                            content::RenderFrameHost* frame);
++  static std::string ChangedStateForKind(
++      chrome::mojom::PrometheusActionKind kind);
++  static std::string BuildChangeReport(
++      std::string changed_state,
++      std::string target_ref,
++      bool verification_succeeded,
++      bool value_changed,
++      std::optional<GURL> navigation_url,
++      std::optional<std::string> navigation_status);
++
++  void OnPageContentReady(
++      optimization_guide::AIPageContentResultOrError page_content_result);
++  void OnActionPerformed(
++      chrome::mojom::PrometheusActionResultPtr action_result);
++  void OnMojoDisconnected();
++  void OnWaitComplete(PrometheusWaitResult wait_result);
++  void Complete(AgentRouteResult result);
++  AgentRouteResult StaleTargetResult(std::string changed_state) const;
++  AgentRouteResult RendererFailureResult() const;
++
++  const AgentRouteName route_name_;
++  const chrome::mojom::PrometheusActionKind kind_;
++  base::WeakPtr<content::WebContents> web_contents_;
++  content::WeakDocumentPtr requested_document_;
++  const AgentPageActionRequest action_request_;
++  const GURL initial_url_;
++  HistoryCheckCallback history_check_callback_;
++  CompletionCallback completion_callback_;
++  base::OnceClosure finished_callback_;
++  std::string resolved_ref_;
++  bool value_changed_ = false;
++  bool completed_ = false;
++  mojo::AssociatedRemote<chrome::mojom::PrometheusRenderFrame> remote_;
++  std::unique_ptr<PrometheusPageWaiter> waiter_;
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ACTION_DISPATCHER_H_
+diff --git a/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc b/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc
+index d1ddf8d14e..4d30bb3b84 100644
+--- a/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc
+@@ -6,9 +6,12 @@
+ 
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
++#include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/values.h"
+ #include "chrome/browser/prometheus/prometheus_agent_route.h"
+ #include "chrome/browser/prometheus/prometheus_page_snapshot.h"
+@@ -18,8 +21,46 @@
+ #include "url/gurl.h"
+ 
+ namespace prometheus {
++
++class PrometheusPageActionDispatcherTestPeer {
++ public:
++  static void Disconnect(PrometheusPageActionDispatcher* dispatcher) {
++    dispatcher->OnMojoDisconnected();
++  }
++
++  static void DeliverWait(PrometheusPageActionDispatcher* dispatcher,
++                          PrometheusWaitResult result) {
++    dispatcher->OnWaitComplete(result);
++  }
++
++  static void DeliverRendererResult(
++      PrometheusPageActionDispatcher* dispatcher,
++      chrome::mojom::PrometheusActionResultPtr result) {
++    dispatcher->OnActionPerformed(std::move(result));
++  }
++};
++
+ namespace {
+ 
++scoped_refptr<PrometheusPageActionDispatcher> MakeDetachedOperation(
++    int* completion_count,
++    int* finished_count,
++    AgentRouteResult* captured_result) {
++  AgentPageActionRequest request;
++  request.element.element_ref = "document:9";
++  return base::MakeRefCounted<PrometheusPageActionDispatcher>(
++      AgentRouteName::kClick, chrome::mojom::PrometheusActionKind::kClick,
++      /*web_contents=*/nullptr, /*requested_frame=*/nullptr, std::move(request),
++      base::BindOnce([](std::string) -> std::optional<bool> { return false; }),
++      base::BindOnce(
++          [](int* count, AgentRouteResult* output, AgentRouteResult result) {
++            ++*count;
++            *output = std::move(result);
++          },
++          completion_count, captured_result),
++      base::BindOnce([](int* count) { ++*count; }, finished_count));
++}
++
+ TEST(PrometheusPageActionDispatcherTest, RejectsOversizedBrowserInputs) {
+   AgentPageActionRequest request;
+   request.element.element_ref = std::string(4097, 'r');
+@@ -61,8 +102,8 @@ TEST(PrometheusPageActionDispatcherTest,
+   target.selector = "button[name=Cancel]";
+   std::string resolved_ref;
+   AgentRouteResult result =
+-      PrometheusPageActionDispatcher::ResolveFallbackForTesting(
+-          nodes, target, &resolved_ref);
++      PrometheusPageActionDispatcher::ResolveFallbackForTesting(nodes, target,
++                                                                &resolved_ref);
+   EXPECT_TRUE(result.ok);
+   EXPECT_EQ("document:3", resolved_ref);
+ 
+@@ -90,8 +131,8 @@ TEST(PrometheusPageActionDispatcherTest,
+      ChangeReportEscapesJsonAndExcludesRequestContent) {
+   const std::string report =
+       PrometheusPageActionDispatcher::BuildChangeReportForTesting(
+-          "text_typed", "document:\"7\\tail", true, true,
+-          std::nullopt, std::nullopt);
++          "text_typed", "document:\"7\\tail", true, true, std::nullopt,
++          std::nullopt);
+   std::optional<base::DictValue> parsed =
+       base::JSONReader::ReadDict(report, base::JSON_PARSE_RFC);
+   ASSERT_TRUE(parsed.has_value());
+@@ -109,8 +150,8 @@ TEST(PrometheusPageActionDispatcherTest,
+   AgentRouteResult timeout =
+       PrometheusPageActionDispatcher::BuildWaitResultForTesting(
+           chrome::mojom::PrometheusActionKind::kClick, "document:4",
+-          /*value_changed=*/false,
+-          PrometheusWaitResult{.timed_out = true}, GURL(), GURL());
++          /*value_changed=*/false, PrometheusWaitResult{.timed_out = true},
++          GURL(), GURL());
+   EXPECT_FALSE(timeout.ok);
+   EXPECT_EQ(AgentErrorCode::kVerificationFailed, timeout.error_code);
+   ASSERT_EQ(1u, timeout.changed_state.size());
+@@ -121,11 +162,59 @@ TEST(PrometheusPageActionDispatcherTest,
+   AgentRouteResult stale =
+       PrometheusPageActionDispatcher::BuildWaitResultForTesting(
+           chrome::mojom::PrometheusActionKind::kClick, "document:4",
+-          /*value_changed=*/false,
+-          PrometheusWaitResult{.target_gone = true}, GURL(), GURL());
++          /*value_changed=*/false, PrometheusWaitResult{.target_gone = true},
++          GURL(), GURL());
+   EXPECT_FALSE(stale.ok);
+   EXPECT_EQ(AgentErrorCode::kStaleTarget, stale.error_code);
+ }
+ 
++TEST(PrometheusPageActionDispatcherTest,
++     DisconnectAndLateWaitCompleteExactlyOnce) {
++  int completion_count = 0;
++  int finished_count = 0;
++  AgentRouteResult captured_result;
++  scoped_refptr<PrometheusPageActionDispatcher> operation =
++      MakeDetachedOperation(&completion_count, &finished_count,
++                            &captured_result);
++
++  PrometheusPageActionDispatcherTestPeer::Disconnect(operation.get());
++  PrometheusPageActionDispatcherTestPeer::DeliverWait(
++      operation.get(), PrometheusWaitResult{.settled = true});
++  operation->Cancel(AgentRouteResult::Failure(
++      AgentErrorCode::kBrowserShuttingDown, "late cancel", "late cancel"));
++
++  EXPECT_EQ(1, completion_count);
++  EXPECT_EQ(1, finished_count);
++  EXPECT_FALSE(captured_result.ok);
++  EXPECT_EQ(AgentErrorCode::kStaleTarget, captured_result.error_code);
++}
++
++TEST(PrometheusPageActionDispatcherTest,
++     RendererFailureCompletesBeforeAnyWaitResult) {
++  int completion_count = 0;
++  int finished_count = 0;
++  AgentRouteResult captured_result;
++  scoped_refptr<PrometheusPageActionDispatcher> operation =
++      MakeDetachedOperation(&completion_count, &finished_count,
++                            &captured_result);
++
++  auto renderer_result = chrome::mojom::PrometheusActionResult::New();
++  renderer_result->ok = false;
++  renderer_result->error_message = "renderer content must not escape";
++  PrometheusPageActionDispatcherTestPeer::DeliverRendererResult(
++      operation.get(), std::move(renderer_result));
++  PrometheusPageActionDispatcherTestPeer::DeliverWait(
++      operation.get(), PrometheusWaitResult{.settled = true});
++
++  EXPECT_EQ(1, completion_count);
++  EXPECT_EQ(1, finished_count);
++  EXPECT_FALSE(captured_result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, captured_result.error_code);
++  ASSERT_TRUE(captured_result.page_result.has_value());
++  EXPECT_EQ(std::string::npos,
++            captured_result.page_result->change_report_json.find(
++                "renderer content must not escape"));
++}
++
+ }  // namespace
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot.cc b/chrome/browser/prometheus/prometheus_page_snapshot.cc
+index 55751b6c68..7f5af0f05a 100644
+--- a/chrome/browser/prometheus/prometheus_page_snapshot.cc
++++ b/chrome/browser/prometheus/prometheus_page_snapshot.cc
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <string_view>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/check.h"
+ #include "base/json/json_writer.h"
+@@ -37,6 +38,7 @@ constexpr size_t kMaxNameBytes = 80;
+ constexpr size_t kMaxTextSnippetBytes = 200;
+ constexpr size_t kMaxInputValueBytes = 200;
+ constexpr size_t kMinimumJsonBytes = 2;
++constexpr size_t kMaximumTraversalNodes = 10000;
+ 
+ std::string BoundUtf8(std::string_view value, size_t max_bytes) {
+   return std::string(base::TruncateUTF8ToByteSize(value, max_bytes));
+@@ -308,11 +310,30 @@ base::DictValue NodeToValue(const PrometheusSnapshotNode& node) {
+ class SnapshotWalker {
+  public:
+   SnapshotWalker(bool compact, size_t max_nodes)
+-      : compact_(compact), max_nodes_(max_nodes) {}
++      : compact_(compact),
++        max_nodes_(max_nodes),
++        max_traversal_nodes_(
++            std::min(kMaximumTraversalNodes,
++                     std::max<size_t>(100,
++                                      max_nodes > kMaximumTraversalNodes / 8
++                                          ? kMaximumTraversalNodes
++                                          : max_nodes * 8))) {}
+ 
+   void Walk(const ContentNode& content_node, std::string_view document_token) {
++    if (visited_nodes_ >= max_traversal_nodes_) {
++      truncated_ = true;
++      ++omitted_count_;
++      return;
++    }
++    ++visited_nodes_;
++
+     if (!content_node.has_content_attributes()) {
+       for (const ContentNode& child : content_node.children_nodes()) {
++        if (visited_nodes_ >= max_traversal_nodes_) {
++          truncated_ = true;
++          ++omitted_count_;
++          break;
++        }
+         Walk(child, document_token);
+       }
+       return;
+@@ -323,7 +344,7 @@ class SnapshotWalker {
+     const bool emit = !compact_ || IsCompactNode(attributes, node);
+     if (emit) {
+       if (nodes_.size() < max_nodes_) {
+-        nodes_.Append(NodeToValue(node));
++        nodes_.push_back(std::move(node));
+       } else {
+         truncated_ = true;
+         ++omitted_count_;
+@@ -353,18 +374,25 @@ class SnapshotWalker {
+                                  .serialized_token();
+     }
+     for (const ContentNode& child : content_node.children_nodes()) {
++      if (visited_nodes_ >= max_traversal_nodes_) {
++        truncated_ = true;
++        ++omitted_count_;
++        break;
++      }
+       Walk(child, child_document_token);
+     }
+   }
+ 
+-  base::ListValue TakeNodes() { return std::move(nodes_); }
++  std::vector<PrometheusSnapshotNode> TakeNodes() { return std::move(nodes_); }
+   bool truncated() const { return truncated_; }
+   size_t omitted_count() const { return omitted_count_; }
+ 
+  private:
+   const bool compact_;
+   const size_t max_nodes_;
+-  base::ListValue nodes_;
++  const size_t max_traversal_nodes_;
++  std::vector<PrometheusSnapshotNode> nodes_;
++  size_t visited_nodes_ = 0;
+   bool truncated_ = false;
+   size_t omitted_count_ = 0;
+ };
+@@ -384,33 +412,31 @@ std::string SerializeBounded(base::ListValue nodes,
+   return json;
+ }
+ 
+-}  // namespace
+-
+-std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
+-                              const std::string& primary_document_token,
+-                              bool compact,
+-                              size_t max_nodes,
+-                              bool* out_truncated,
+-                              size_t* out_omitted_count) {
+-  return BuildSnapshotJson(page_content, primary_document_token, compact,
+-                           max_nodes, std::numeric_limits<size_t>::max(),
+-                           out_truncated, out_omitted_count);
++base::ListValue NodesToValue(const std::vector<PrometheusSnapshotNode>& nodes) {
++  base::ListValue values;
++  values.reserve(nodes.size());
++  for (const PrometheusSnapshotNode& node : nodes) {
++    values.Append(NodeToValue(node));
++  }
++  return values;
+ }
+ 
+-std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
+-                              const std::string& primary_document_token,
+-                              bool compact,
+-                              size_t max_nodes,
+-                              size_t max_chars,
+-                              bool* out_truncated,
+-                              size_t* out_omitted_count) {
++}  // namespace
++
++std::vector<PrometheusSnapshotNode> BuildSnapshotNodes(
++    const AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    bool compact,
++    size_t max_nodes,
++    bool* out_truncated,
++    size_t* out_omitted_count) {
+   CHECK(out_truncated);
+   CHECK(out_omitted_count);
+   *out_truncated = false;
+   *out_omitted_count = 0;
+ 
+   if (!page_content.has_root_node()) {
+-    return "[]";
++    return {};
+   }
+   std::string document_token = primary_document_token;
+   if (document_token.empty() && page_content.has_main_frame_data() &&
+@@ -426,7 +452,31 @@ std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
+   walker.Walk(page_content.root_node(), document_token);
+   *out_truncated = walker.truncated();
+   *out_omitted_count = walker.omitted_count();
+-  return SerializeBounded(walker.TakeNodes(), max_chars, out_truncated,
++  return walker.TakeNodes();
++}
++
++std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
++                              const std::string& primary_document_token,
++                              bool compact,
++                              size_t max_nodes,
++                              bool* out_truncated,
++                              size_t* out_omitted_count) {
++  return BuildSnapshotJson(page_content, primary_document_token, compact,
++                           max_nodes, std::numeric_limits<size_t>::max(),
++                           out_truncated, out_omitted_count);
++}
++
++std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
++                              const std::string& primary_document_token,
++                              bool compact,
++                              size_t max_nodes,
++                              size_t max_chars,
++                              bool* out_truncated,
++                              size_t* out_omitted_count) {
++  std::vector<PrometheusSnapshotNode> nodes =
++      BuildSnapshotNodes(page_content, primary_document_token, compact,
++                         max_nodes, out_truncated, out_omitted_count);
++  return SerializeBounded(NodesToValue(nodes), max_chars, out_truncated,
+                           out_omitted_count);
+ }
+ 
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot.h b/chrome/browser/prometheus/prometheus_page_snapshot.h
+index 72c83fceed..aa43df6c99 100644
+--- a/chrome/browser/prometheus/prometheus_page_snapshot.h
++++ b/chrome/browser/prometheus/prometheus_page_snapshot.h
+@@ -9,6 +9,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ namespace optimization_guide::proto {
+ class AnnotatedPageContent;
+@@ -38,6 +39,17 @@ struct PrometheusSnapshotNode {
+   std::string frame_restricted_reason;
+ };
+ 
++// Builds a bounded in-memory view using the same walk as BuildSnapshotJson.
++// This is used for exact selector_hint/accessibility-name fallback matching;
++// callers must reject a truncated result because uniqueness is then unknown.
++std::vector<PrometheusSnapshotNode> BuildSnapshotNodes(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    bool compact,
++    size_t max_nodes,
++    bool* out_truncated,
++    size_t* out_omitted_count);
++
+ std::string BuildSnapshotJson(
+     const optimization_guide::proto::AnnotatedPageContent& page_content,
+     const std::string& primary_document_token,
+-- 
+2.54.0 (Apple Git-157)
+

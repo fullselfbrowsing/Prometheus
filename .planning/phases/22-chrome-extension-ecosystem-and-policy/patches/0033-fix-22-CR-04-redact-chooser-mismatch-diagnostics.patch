@@ -1,0 +1,198 @@
+From ffd4faeea287e31d990bdd56f152dbd910460eab Mon Sep 17 00:00:00 2001
+From: Lakshman Turlapati <lakshmantvnm@gmail.com>
+Date: Mon, 31 Aug 2026 10:06:04 -0500
+Subject: [PATCH 33/38] fix(22): CR-04 redact chooser mismatch diagnostics
+
+---
+ .../prometheus_extension_smoke_browsertest.cc | 41 ++++++++++++
+ .../prometheus_extension_smoke_controller.cc  | 65 ++++++++++++-------
+ .../prometheus_extension_smoke_controller.h   |  7 ++
+ 3 files changed, 89 insertions(+), 24 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc b/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc
+index c1b591adcf..273f398432 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_browsertest.cc
+@@ -14,6 +14,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/test/bind.h"
++#include "base/test/mock_log.h"
+ #include "base/test/run_until.h"
+ #include "base/test/test_timeouts.h"
+ #include "base/threading/thread_restrictions.h"
+@@ -35,6 +36,7 @@
+ #include "content/public/test/test_utils.h"
+ #include "crypto/hash.h"
+ #include "extensions/browser/api_test_utils.h"
++#include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "ui/shell_dialogs/fake_select_file_dialog.h"
+ #include "ui/shell_dialogs/select_file_dialog.h"
+@@ -43,6 +45,17 @@
+ 
+ namespace prometheus {
+ 
++namespace {
++
++using ::testing::_;
++using ::testing::AnyNumber;
++using ::testing::DoAll;
++using ::testing::HasSubstr;
++using ::testing::Return;
++using ::testing::SaveArg;
++
++}  // namespace
++
+ class PrometheusExtensionSmokeControllerBrowserTest
+     : public InProcessBrowserTest {
+  protected:
+@@ -114,6 +127,34 @@ class PrometheusExtensionSmokeControllerBrowserTest
+   base::FilePath result_path_;
+ };
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusExtensionSmokeControllerBrowserTest,
++                       ChooserMismatchDiagnosticNeverLogsUrls) {
++  const GURL caller(
++      "https://example.test/private/path?secret=CHOOSER_SENTINEL#fragment");
++  const GURL expected("chrome://extensions/?expected=EXPECTED_SENTINEL");
++  std::string mismatch_log;
++  base::test::MockLog log;
++  EXPECT_CALL(log, Log(_, _, _, _, _))
++      .Times(AnyNumber())
++      .WillRepeatedly(Return(false));
++  EXPECT_CALL(log,
++              Log(logging::LOGGING_ERROR, _, _, _,
++                  HasSubstr("prometheus smoke chooser mismatch")))
++      .WillOnce(DoAll(SaveArg<4>(&mismatch_log), Return(true)));
++  log.StartCapturingLogs();
++  LogPrometheusExtensionSmokeChooserMismatchForTesting(&caller, expected);
++  log.StopCapturingLogs();
++
++  EXPECT_THAT(mismatch_log, HasSubstr("has_controller=1"));
++  EXPECT_THAT(mismatch_log, HasSubstr("has_caller=1"));
++  EXPECT_THAT(mismatch_log, HasSubstr("has_expected_caller=1"));
++  EXPECT_THAT(mismatch_log, HasSubstr("caller_matches_expected=0"));
++  EXPECT_THAT(mismatch_log, ::testing::Not(HasSubstr("CHOOSER_SENTINEL")));
++  EXPECT_THAT(mismatch_log, ::testing::Not(HasSubstr("EXPECTED_SENTINEL")));
++  EXPECT_THAT(mismatch_log, ::testing::Not(HasSubstr("/private/path")));
++  EXPECT_THAT(mismatch_log, ::testing::Not(HasSubstr("example.test")));
++}
++
+ // The native lifecycle asserted through kOptionsRoutingChecked: a real
+ // chrome://extensions manager, the real developer-mode toggle, the real
+ // Load-unpacked click through the one-shot chooser answering the
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc b/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
+index 0e2c5faa94..992d8efccb 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_controller.cc
+@@ -76,6 +76,23 @@ constexpr base::TimeDelta kRemoveConfirmationTimeout = base::Seconds(10);
+ // views::Widget::Init() then copies into Widget::InitParams::name.
+ constexpr char kUninstallDialogWidgetName[] = "ExtensionUninstallDialog";
+ 
++void LogChooserMismatch(bool has_controller,
++                        bool stage_ok,
++                        bool type_ok,
++                        bool title_ok,
++                        bool window_ok,
++                        const GURL* caller,
++                        const GURL& expected_caller) {
++  const bool has_expected_caller = !expected_caller.is_empty();
++  LOG(ERROR) << "prometheus smoke chooser mismatch: has_controller="
++             << has_controller << " stage_ok=" << stage_ok
++             << " type_ok=" << type_ok << " title_ok=" << title_ok
++             << " window_ok=" << window_ok << " has_caller=" << !!caller
++             << " has_expected_caller=" << has_expected_caller
++             << " caller_matches_expected="
++             << (caller && has_expected_caller && *caller == expected_caller);
++}
++
+ // Returns true once the extension's activation has settled at the *process*
+ // level, not merely at the registry-notification level: the registry reports it
+ // ready, it owns at least one renderer process, and every renderer process
+@@ -526,6 +543,14 @@ bool TryAcceptVisibleUninstallConfirmationDialog(Browser* browser) {
+ 
+ }  // namespace
+ 
++void LogPrometheusExtensionSmokeChooserMismatchForTesting(
++    const GURL* caller,
++    const GURL& expected_caller) {
++  LogChooserMismatch(/*has_controller=*/true, /*stage_ok=*/true,
++                     /*type_ok=*/true, /*title_ok=*/true,
++                     /*window_ok=*/true, caller, expected_caller);
++}
++
+ // Real content::WebContentsObserver used only to learn when a tab this
+ // controller opened (the manager or the options page) has finished its
+ // initial load. Carries no script/content access of its own.
+@@ -587,33 +612,25 @@ class PrometheusExtensionSmokeController::OneShotChooser
+     if (!current_listener) {
+       return;
+     }
+-    const bool matches =
++    const bool has_controller = !!controller_;
++    const bool stage_ok =
+         controller_ &&
+         controller_->stage_ ==
+-            PrometheusExtensionSmokeStage::kLoadUnpackedClicked &&
+-        type == SELECT_EXISTING_FOLDER &&
+-        title == controller_->expected_chooser_title_ &&
+-        owning_window == controller_->expected_chooser_window_ && caller &&
+-        *caller == controller_->expected_chooser_caller_ &&
+-        !controller_->expected_chooser_caller_.is_empty();
++            PrometheusExtensionSmokeStage::kLoadUnpackedClicked;
++    const bool type_ok = type == SELECT_EXISTING_FOLDER;
++    const bool title_ok =
++        controller_ && title == controller_->expected_chooser_title_;
++    const bool window_ok =
++        controller_ && owning_window == controller_->expected_chooser_window_;
++    const GURL expected_caller =
++        controller_ ? controller_->expected_chooser_caller_ : GURL();
++    const bool caller_matches_expected =
++        caller && !expected_caller.is_empty() && *caller == expected_caller;
++    const bool matches = has_controller && stage_ok && type_ok && title_ok &&
++                         window_ok && caller_matches_expected;
+     if (!matches) {
+-      LOG(ERROR) << "prometheus smoke chooser mismatch: has_controller="
+-                  << !!controller_ << " stage_ok="
+-                  << (controller_ &&
+-                      controller_->stage_ ==
+-                          PrometheusExtensionSmokeStage::kLoadUnpackedClicked)
+-                  << " type_ok=" << (type == SELECT_EXISTING_FOLDER)
+-                  << " title_ok="
+-                  << (controller_ &&
+-                      title == controller_->expected_chooser_title_)
+-                  << " window_ok="
+-                  << (controller_ && owning_window ==
+-                                          controller_->expected_chooser_window_)
+-                  << " has_caller=" << !!caller << " caller="
+-                  << (caller ? caller->spec() : std::string("<null>"))
+-                  << " expected_caller="
+-                  << (controller_ ? controller_->expected_chooser_caller_.spec()
+-                                  : std::string("<no controller>"));
++      LogChooserMismatch(has_controller, stage_ok, type_ok, title_ok,
++                         window_ok, caller, expected_caller);
+       current_listener->FileSelectionCanceled();
+       return;
+     }
+diff --git a/chrome/browser/prometheus/prometheus_extension_smoke_controller.h b/chrome/browser/prometheus/prometheus_extension_smoke_controller.h
+index 42653a2c5d..725a8ea6fe 100644
+--- a/chrome/browser/prometheus/prometheus_extension_smoke_controller.h
++++ b/chrome/browser/prometheus/prometheus_extension_smoke_controller.h
+@@ -78,6 +78,13 @@ enum class PrometheusExtensionSmokePendingTransition {
+ std::string_view PrometheusExtensionSmokeStageToString(
+     PrometheusExtensionSmokeStage stage);
+ 
++// Exercises the production mismatch diagnostic without constructing the
++// one-shot chooser. The diagnostic must log only closed match facts; neither
++// URL is ever rendered.
++void LogPrometheusExtensionSmokeChooserMismatchForTesting(
++    const GURL* caller,
++    const GURL& expected_caller);
++
+ // Owns the one-shot native lifecycle drive over a real chrome://extensions
+ // manager tab in the disposable, non-official, test-typed profile the
+ // bootstrap validated. Composed exactly once by PrometheusBrowserMainExtraParts
+-- 
+2.54.0 (Apple Git-157)
+

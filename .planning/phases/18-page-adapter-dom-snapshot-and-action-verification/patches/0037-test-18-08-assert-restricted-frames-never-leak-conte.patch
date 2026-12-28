@@ -1,0 +1,115 @@
+From 4c0a186c6b2858a53ecae2e76e8718dac33c2fac Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 13:32:38 -0500
+Subject: [PATCH 37/38] test(18-08): assert restricted frames never leak
+ content
+
+---
+ .../prometheus_agent_audit_unittest.cc        |  2 ++
+ .../prometheus_page_adapter_browsertest.cc    | 33 +++++++++++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc b/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
+index f145b49ec0..875cab2be3 100644
+--- a/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_agent_audit_unittest.cc
+@@ -53,6 +53,8 @@ TEST_F(PrometheusAgentAuditTest, AcceptsStablePage18ChangedStateConstants) {
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("visible_text_returned"));
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("snapshot_returned"));
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("js_executed"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("js_mutation_verified"));
++  EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("no_verified_change"));
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("element_clicked"));
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("verification_timeout"));
+   EXPECT_TRUE(IsAgentRouteAuditMetadataSafe("file_drop_denied"));
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index c23525d634..77de2795bc 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -163,6 +163,17 @@ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+     }
+   }
+ 
++  void ExpectLastAuditError(AgentRouteName route_name,
++                            AgentErrorCode error_code) {
++    const std::vector<AgentRouteAuditRecord> records =
++        service().audit_log_for_testing().GetRecentRecordsForTesting();
++    ASSERT_FALSE(records.empty());
++    const AgentRouteAuditRecord& audit = records.back();
++    EXPECT_EQ(route_name, audit.route_name);
++    EXPECT_EQ(error_code, audit.error_code);
++    EXPECT_TRUE(audit.changed_state.empty());
++  }
++
+  protected:
+   AgentSessionRegistry registry_{4, base::Minutes(5)};
+   PrometheusAgentService service_{&registry_};
+@@ -570,7 +581,11 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_FALSE(result.page_result.has_value());
++  EXPECT_TRUE(result.changed_state.empty());
+   EXPECT_EQ(std::string::npos, result.message.find("Child input"));
++  ExpectLastAuditError(AgentRouteName::kReadPage,
++                       AgentErrorCode::kFrameRestricted);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+@@ -590,7 +605,11 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_FALSE(result.page_result.has_value());
++  EXPECT_TRUE(result.changed_state.empty());
+   EXPECT_EQ(std::string::npos, result.message.find("sandboxed content"));
++  ExpectLastAuditError(AgentRouteName::kReadPage,
++                       AgentErrorCode::kFrameRestricted);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+@@ -618,6 +637,9 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kStaleTarget, result.error_code);
++  EXPECT_FALSE(result.page_result.has_value());
++  EXPECT_TRUE(result.changed_state.empty());
++  ExpectLastAuditError(AgentRouteName::kReadPage, AgentErrorCode::kStaleTarget);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+@@ -643,6 +665,9 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kStaleTarget, result.error_code);
++  EXPECT_FALSE(result.page_result.has_value());
++  EXPECT_TRUE(result.changed_state.empty());
++  ExpectLastAuditError(AgentRouteName::kReadPage, AgentErrorCode::kStaleTarget);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusPrerenderedFrameBrowserTest,
+@@ -663,6 +688,10 @@ IN_PROC_BROWSER_TEST_F(PrometheusPrerenderedFrameBrowserTest,
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_FALSE(result.page_result.has_value());
++  EXPECT_TRUE(result.changed_state.empty());
++  ExpectLastAuditError(AgentRouteName::kReadPage,
++                       AgentErrorCode::kFrameRestricted);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusFencedFrameBrowserTest,
+@@ -686,6 +715,10 @@ IN_PROC_BROWSER_TEST_F(PrometheusFencedFrameBrowserTest,
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_FALSE(result.page_result.has_value());
++  EXPECT_TRUE(result.changed_state.empty());
++  ExpectLastAuditError(AgentRouteName::kReadPage,
++                       AgentErrorCode::kFrameRestricted);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,165 @@
+From 2792712b8f544907733f498f905dff049caf5720 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:57:57 -0500
+Subject: [PATCH 32/38] test(18-08): specify browser action orchestration
+
+- require bounded action inputs and exact fallback matching
+- require JSON-safe content-free reports and typed wait failures
+---
+ chrome/browser/prometheus/BUILD.gn            |   1 +
+ ...metheus_page_action_dispatcher_unittest.cc | 131 ++++++++++++++++++
+ 2 files changed, 132 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index f0a08ba836..d8e9a28b16 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -212,6 +212,7 @@ test("prometheus_unittests") {
+     "prometheus_color_mixer_unittest.cc",
+     "prometheus_css_emission_unittest.cc",
+     "prometheus_page_adapter_unittest.cc",
++    "prometheus_page_action_dispatcher_unittest.cc",
+     "prometheus_page_action_history_unittest.cc",
+     "prometheus_page_js_executor_unittest.cc",
+     "prometheus_page_snapshot_unittest.cc",
+diff --git a/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc b/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc
+new file mode 100644
+index 0000000000..d1ddf8d14e
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_action_dispatcher_unittest.cc
+@@ -0,0 +1,131 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_action_dispatcher.h"
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/json/json_reader.h"
++#include "base/values.h"
++#include "chrome/browser/prometheus/prometheus_agent_route.h"
++#include "chrome/browser/prometheus/prometheus_page_snapshot.h"
++#include "chrome/browser/prometheus/prometheus_page_waiter.h"
++#include "chrome/common/prometheus_render_frame.mojom.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace prometheus {
++namespace {
++
++TEST(PrometheusPageActionDispatcherTest, RejectsOversizedBrowserInputs) {
++  AgentPageActionRequest request;
++  request.element.element_ref = std::string(4097, 'r');
++  AgentRouteResult result =
++      PrometheusPageActionDispatcher::ValidateRequestForTesting(
++          chrome::mojom::PrometheusActionKind::kClick, request);
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidPageInput, result.error_code);
++
++  request.element.element_ref = "document:7";
++  request.text = std::string(20001, 't');
++  result = PrometheusPageActionDispatcher::ValidateRequestForTesting(
++      chrome::mojom::PrometheusActionKind::kTypeText, request);
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidPageInput, result.error_code);
++
++  request.text.reset();
++  request.option_value = std::string(4097, 'o');
++  result = PrometheusPageActionDispatcher::ValidateRequestForTesting(
++      chrome::mojom::PrometheusActionKind::kSelectOption, request);
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidPageInput, result.error_code);
++}
++
++TEST(PrometheusPageActionDispatcherTest,
++     SelectorAndAccessibleNameRequireUniqueExactMatch) {
++  std::vector<PrometheusSnapshotNode> nodes(3);
++  nodes[0].ref = "document:1";
++  nodes[0].selector_hint = "button[name=Save]";
++  nodes[0].name = "Save";
++  nodes[1].ref = "document:2";
++  nodes[1].selector_hint = "button[name=Save]";
++  nodes[1].name = "Save copy";
++  nodes[2].ref = "document:3";
++  nodes[2].selector_hint = "button[name=Cancel]";
++  nodes[2].name = "Cancel";
++
++  AgentElementTarget target;
++  target.selector = "button[name=Cancel]";
++  std::string resolved_ref;
++  AgentRouteResult result =
++      PrometheusPageActionDispatcher::ResolveFallbackForTesting(
++          nodes, target, &resolved_ref);
++  EXPECT_TRUE(result.ok);
++  EXPECT_EQ("document:3", resolved_ref);
++
++  target.selector = "button[name=Save]";
++  result = PrometheusPageActionDispatcher::ResolveFallbackForTesting(
++      nodes, target, &resolved_ref);
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, result.error_code);
++
++  target.selector.reset();
++  target.accessible_name = "Save";
++  result = PrometheusPageActionDispatcher::ResolveFallbackForTesting(
++      nodes, target, &resolved_ref);
++  EXPECT_TRUE(result.ok);
++  EXPECT_EQ("document:1", resolved_ref);
++
++  target.accessible_name = "save";
++  result = PrometheusPageActionDispatcher::ResolveFallbackForTesting(
++      nodes, target, &resolved_ref);
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidTarget, result.error_code);
++}
++
++TEST(PrometheusPageActionDispatcherTest,
++     ChangeReportEscapesJsonAndExcludesRequestContent) {
++  const std::string report =
++      PrometheusPageActionDispatcher::BuildChangeReportForTesting(
++          "text_typed", "document:\"7\\tail", true, true,
++          std::nullopt, std::nullopt);
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(report, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(parsed.has_value());
++  EXPECT_EQ("text_typed", *parsed->FindString("changed_state"));
++  EXPECT_EQ("document:\"7\\tail", *parsed->FindString("target_ref"));
++  EXPECT_TRUE(parsed->FindBool("verification_succeeded").value_or(false));
++  EXPECT_TRUE(parsed->FindBool("value_changed").value_or(false));
++  EXPECT_EQ(std::string::npos, report.find("typed secret"));
++  EXPECT_EQ(std::string::npos, report.find("selector"));
++  EXPECT_EQ(std::string::npos, report.find("option_value"));
++}
++
++TEST(PrometheusPageActionDispatcherTest,
++     WaitTimeoutAndTargetGoneAreTypedFailures) {
++  AgentRouteResult timeout =
++      PrometheusPageActionDispatcher::BuildWaitResultForTesting(
++          chrome::mojom::PrometheusActionKind::kClick, "document:4",
++          /*value_changed=*/false,
++          PrometheusWaitResult{.timed_out = true}, GURL(), GURL());
++  EXPECT_FALSE(timeout.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, timeout.error_code);
++  ASSERT_EQ(1u, timeout.changed_state.size());
++  EXPECT_EQ("verification_timeout", timeout.changed_state[0]);
++  ASSERT_TRUE(timeout.page_result.has_value());
++  EXPECT_FALSE(timeout.page_result->verification_succeeded);
++
++  AgentRouteResult stale =
++      PrometheusPageActionDispatcher::BuildWaitResultForTesting(
++          chrome::mojom::PrometheusActionKind::kClick, "document:4",
++          /*value_changed=*/false,
++          PrometheusWaitResult{.target_gone = true}, GURL(), GURL());
++  EXPECT_FALSE(stale.ok);
++  EXPECT_EQ(AgentErrorCode::kStaleTarget, stale.error_code);
++}
++
++}  // namespace
++}  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

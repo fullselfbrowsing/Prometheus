@@ -1,0 +1,82 @@
+From 4a16569a5121a1e1089a6050d060f6fbf7df43d1 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:41:55 -0500
+Subject: [PATCH 31/38] fix(18-07): defer page monitor destruction safely
+
+- transfer monitor ownership to the posted completion task
+- avoid deleting PageSettledMonitor from its active ready callback stack
+- document waiter ownership and simulate the default ten-second late callback
+---
+ .../browser/prometheus/prometheus_page_waiter.cc  | 15 +++++++++++++--
+ .../browser/prometheus/prometheus_page_waiter.h   |  2 ++
+ .../prometheus/prometheus_page_waiter_unittest.cc |  4 ++++
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter.cc b/chrome/browser/prometheus/prometheus_page_waiter.cc
+index df7bf49e33..e0f0f6e42a 100644
+--- a/chrome/browser/prometheus/prometheus_page_waiter.cc
++++ b/chrome/browser/prometheus/prometheus_page_waiter.cc
+@@ -20,6 +20,16 @@ namespace {
+ 
+ constexpr base::TimeDelta kPrometheusPageWaitTimeout = base::Seconds(8);
+ 
++void RunCompletion(
++    std::unique_ptr<page_content_annotations::PageSettledMonitor> monitor,
++    PrometheusPageWaiter::CompletionCallback callback,
++    PrometheusWaitResult result) {
++  // PageSettledMonitor runs its ready callback from MoveToState(kDone). Destroy
++  // it only from this posted task, after that member function has unwound.
++  monitor.reset();
++  std::move(callback).Run(result);
++}
++
+ }  // namespace
+ 
+ PrometheusPageWaiter::PrometheusPageWaiter()
+@@ -111,12 +121,13 @@ void PrometheusPageWaiter::Complete(PrometheusWaitResult result) {
+   if (!handling_web_contents_destruction_) {
+     Observe(nullptr);
+   }
+-  page_settled_monitor_.reset();
+   weak_factory_.InvalidateWeakPtrs();
+ 
+   CHECK(completion_callback_);
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE, base::BindOnce(std::move(completion_callback_), result));
++      FROM_HERE,
++      base::BindOnce(&RunCompletion, std::move(page_settled_monitor_),
++                     std::move(completion_callback_), result));
+ }
+ 
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter.h b/chrome/browser/prometheus/prometheus_page_waiter.h
+index b56c190037..962ff2675f 100644
+--- a/chrome/browser/prometheus/prometheus_page_waiter.h
++++ b/chrome/browser/prometheus/prometheus_page_waiter.h
+@@ -54,6 +54,8 @@ class PrometheusPageWaiter : public content::WebContentsObserver {
+ 
+   // Starts this instance's only wait. The callback is always posted, including
+   // when the target is already gone or the monitor reports readiness inline.
++  // The caller must retain this waiter until the completion callback runs;
++  // route-layer action operations provide that ownership.
+   void Wait(content::RenderFrameHost* target_frame,
+             CompletionCallback callback);
+ 
+diff --git a/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc b/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+index dc2c19099f..7493cd9b12 100644
+--- a/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_waiter_unittest.cc
+@@ -87,6 +87,10 @@ TEST_F(PrometheusPageWaiterTest, IndependentTimeoutWinsAndLateReadyIsIgnored) {
+   EXPECT_TRUE(result->timed_out);
+   EXPECT_FALSE(result->target_gone);
+ 
++  // Simulate the concrete default delegate's result-less callback at its
++  // default ten-second completion timeout. Prometheus's eight-second result
++  // must already be final.
++  task_environment()->FastForwardBy(base::Seconds(2));
+   ASSERT_TRUE(monitor_ready);
+   std::move(monitor_ready).Run();
+   task_environment()->RunUntilIdle();
+-- 
+2.54.0 (Apple Git-157)
+

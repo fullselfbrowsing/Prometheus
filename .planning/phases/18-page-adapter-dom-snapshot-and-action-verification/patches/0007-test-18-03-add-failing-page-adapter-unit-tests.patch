@@ -1,0 +1,108 @@
+From d46bb04d56eb04628bc25e53369c1c41c1071446 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:03:44 -0500
+Subject: [PATCH 07/38] test(18-03): add failing page adapter unit tests
+
+- exercise deterministic visible-text truncation
+- require typed restricted-frame error mapping
+- prove read-page audit metadata stays content-free
+---
+ chrome/browser/prometheus/BUILD.gn            |  1 +
+ .../prometheus_page_adapter_unittest.cc       | 73 +++++++++++++++++++
+ 2 files changed, 74 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 195c673a3a..febd73cc1c 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -160,6 +160,7 @@ test("prometheus_unittests") {
+     "prometheus_chrome_mode_unittest.cc",
+     "prometheus_color_mixer_unittest.cc",
+     "prometheus_css_emission_unittest.cc",
++    "prometheus_page_adapter_unittest.cc",
+     "prometheus_tab_state_unittest.cc",
+     "prometheus_webui_unittest.cc",
+   ]
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc b/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+new file mode 100644
+index 0000000000..27a8a772f4
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_adapter.h"
++
++#include <string>
++
++#include "chrome/browser/prometheus/prometheus_agent_audit.h"
++#include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace prometheus {
++
++class PrometheusPageAdapterTestPeer {
++ public:
++  static std::string BoundString(std::string input,
++                                 size_t max_chars,
++                                 bool* truncated,
++                                 size_t* omitted_count) {
++    return PrometheusPageAdapter::BoundString(
++        std::move(input), max_chars, truncated, omitted_count);
++  }
++};
++
++namespace {
++
++TEST(PrometheusPageAdapterTest, BoundsVisibleText) {
++  bool truncated = false;
++  size_t omitted_count = 0;
++
++  EXPECT_EQ("visi", PrometheusPageAdapterTestPeer::BoundString(
++                        "visible", 4, &truncated, &omitted_count));
++  EXPECT_TRUE(truncated);
++  EXPECT_EQ(3u, omitted_count);
++
++  truncated = true;
++  omitted_count = 99;
++  EXPECT_EQ("short", PrometheusPageAdapterTestPeer::BoundString(
++                         "short", 5, &truncated, &omitted_count));
++  EXPECT_FALSE(truncated);
++  EXPECT_EQ(0u, omitted_count);
++}
++
++TEST(PrometheusPageErrorTest, FrameRestrictedMapsToTypedError) {
++  AgentRouteResult result = FrameRestricted(
++      "Target frame is restricted", "Choose the primary page frame");
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
++  EXPECT_EQ("FRAME_RESTRICTED", AgentErrorCodeToString(result.error_code));
++  EXPECT_EQ("Target frame is restricted", result.message);
++  EXPECT_EQ("Choose the primary page frame", result.recovery);
++}
++
++TEST(PrometheusPageAdapterTest, ReadPageChangedStateIsAuditSafe) {
++  AgentRouteResult result =
++      AgentRouteResult::Success({"visible_text_returned"});
++  result.page_result.emplace().visible_text = "Visible fixture secret";
++
++  AgentRouteAuditRecord record;
++  record.route_name = AgentRouteName::kReadPage;
++  record.changed_state = result.changed_state;
++
++  ASSERT_EQ(1u, record.changed_state.size());
++  EXPECT_EQ("visible_text_returned", record.changed_state[0]);
++  EXPECT_TRUE(IsAgentRouteAuditRecordSafe(record));
++  EXPECT_EQ(std::string::npos,
++            record.changed_state[0].find(result.page_result->visible_text));
++}
++
++}  // namespace
++}  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

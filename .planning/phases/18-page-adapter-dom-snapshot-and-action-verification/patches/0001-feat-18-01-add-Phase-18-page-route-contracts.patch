@@ -1,0 +1,404 @@
+From c381ba1be574ed81453c5208c4364b5dda5e00d8 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Tue, 7 Jul 2026 10:50:50 -0500
+Subject: [PATCH 01/38] feat(18-01): add Phase 18 page route contracts
+
+- Add AgentRouteName entries for read_page, get_dom_snapshot,
+  get_page_snapshot, execute_js, click, type_text, press_key, scroll,
+  hover, select_option, clear, drag, and drop_file using exact D-03
+  string names
+- Add AgentErrorCode entries kInvalidPageInput, kFrameRestricted,
+  kVerificationFailed, and kRepeatedAction with serialized string forms
+- Define AgentFrameTarget, AgentElementTarget, AgentPageActionRequest,
+  AgentPageReadOptions, AgentPageRequest, and AgentPageResult as
+  plain-data structs with no content/browser includes
+- Wire optional page_request/page_result onto AgentRouteRequest and
+  AgentRouteResult so page payloads stay separate from route metadata
+- Add unit coverage for every new route string, error code, and
+  page payload struct copyability
+---
+ .../prometheus/prometheus_agent_route.cc      |  58 +++++++++
+ .../prometheus/prometheus_agent_route.h       | 118 ++++++++++++++++++
+ .../prometheus_agent_route_unittest.cc        | 110 +++++++++++++++-
+ 3 files changed, 285 insertions(+), 1 deletion(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_agent_route.cc b/chrome/browser/prometheus/prometheus_agent_route.cc
+index a08f21b8ab..37c7537a61 100644
+--- a/chrome/browser/prometheus/prometheus_agent_route.cc
++++ b/chrome/browser/prometheus/prometheus_agent_route.cc
+@@ -31,6 +31,19 @@ constexpr RouteNameEntry kRouteNameEntries[] = {
+     {"open_prometheus_side_panel", AgentRouteName::kOpenPrometheusSidePanel},
+     {"open_prometheus_control_panel",
+      AgentRouteName::kOpenPrometheusControlPanel},
++    {"read_page", AgentRouteName::kReadPage},
++    {"get_dom_snapshot", AgentRouteName::kGetDomSnapshot},
++    {"get_page_snapshot", AgentRouteName::kGetPageSnapshot},
++    {"execute_js", AgentRouteName::kExecuteJs},
++    {"click", AgentRouteName::kClick},
++    {"type_text", AgentRouteName::kTypeText},
++    {"press_key", AgentRouteName::kPressKey},
++    {"scroll", AgentRouteName::kScroll},
++    {"hover", AgentRouteName::kHover},
++    {"select_option", AgentRouteName::kSelectOption},
++    {"clear", AgentRouteName::kClear},
++    {"drag", AgentRouteName::kDrag},
++    {"drop_file", AgentRouteName::kDropFile},
+     {"unsupported_page_action", AgentRouteName::kUnsupportedPageAction},
+ };
+ 
+@@ -41,6 +54,43 @@ AgentTarget::AgentTarget(const AgentTarget&) = default;
+ AgentTarget& AgentTarget::operator=(const AgentTarget&) = default;
+ AgentTarget::~AgentTarget() = default;
+ 
++AgentFrameTarget::AgentFrameTarget() = default;
++AgentFrameTarget::AgentFrameTarget(const AgentFrameTarget&) = default;
++AgentFrameTarget& AgentFrameTarget::operator=(const AgentFrameTarget&) =
++    default;
++AgentFrameTarget::~AgentFrameTarget() = default;
++
++AgentElementTarget::AgentElementTarget() = default;
++AgentElementTarget::AgentElementTarget(const AgentElementTarget&) = default;
++AgentElementTarget& AgentElementTarget::operator=(const AgentElementTarget&) =
++    default;
++AgentElementTarget::~AgentElementTarget() = default;
++
++AgentPageActionRequest::AgentPageActionRequest() = default;
++AgentPageActionRequest::AgentPageActionRequest(
++    const AgentPageActionRequest&) = default;
++AgentPageActionRequest& AgentPageActionRequest::operator=(
++    const AgentPageActionRequest&) = default;
++AgentPageActionRequest::~AgentPageActionRequest() = default;
++
++AgentPageReadOptions::AgentPageReadOptions() = default;
++AgentPageReadOptions::AgentPageReadOptions(const AgentPageReadOptions&) =
++    default;
++AgentPageReadOptions& AgentPageReadOptions::operator=(
++    const AgentPageReadOptions&) = default;
++AgentPageReadOptions::~AgentPageReadOptions() = default;
++
++AgentPageRequest::AgentPageRequest() = default;
++AgentPageRequest::AgentPageRequest(const AgentPageRequest&) = default;
++AgentPageRequest& AgentPageRequest::operator=(const AgentPageRequest&) =
++    default;
++AgentPageRequest::~AgentPageRequest() = default;
++
++AgentPageResult::AgentPageResult() = default;
++AgentPageResult::AgentPageResult(const AgentPageResult&) = default;
++AgentPageResult& AgentPageResult::operator=(const AgentPageResult&) = default;
++AgentPageResult::~AgentPageResult() = default;
++
+ AgentRouteRequest::AgentRouteRequest() = default;
+ AgentRouteRequest::AgentRouteRequest(const AgentRouteRequest&) = default;
+ AgentRouteRequest& AgentRouteRequest::operator=(const AgentRouteRequest&) =
+@@ -118,6 +168,14 @@ std::string_view AgentErrorCodeToString(AgentErrorCode error_code) {
+       return "BROWSER_SHUTTING_DOWN";
+     case AgentErrorCode::kInvalidTarget:
+       return "INVALID_TARGET";
++    case AgentErrorCode::kInvalidPageInput:
++      return "INVALID_PAGE_INPUT";
++    case AgentErrorCode::kFrameRestricted:
++      return "FRAME_RESTRICTED";
++    case AgentErrorCode::kVerificationFailed:
++      return "VERIFICATION_FAILED";
++    case AgentErrorCode::kRepeatedAction:
++      return "REPEATED_ACTION";
+   }
+ }
+ 
+diff --git a/chrome/browser/prometheus/prometheus_agent_route.h b/chrome/browser/prometheus/prometheus_agent_route.h
+index cda1e0b1ed..30f545d26b 100644
+--- a/chrome/browser/prometheus/prometheus_agent_route.h
++++ b/chrome/browser/prometheus/prometheus_agent_route.h
+@@ -31,6 +31,19 @@ enum class AgentRouteName {
+   kOpenPrometheusNewTab,
+   kOpenPrometheusSidePanel,
+   kOpenPrometheusControlPanel,
++  kReadPage,
++  kGetDomSnapshot,
++  kGetPageSnapshot,
++  kExecuteJs,
++  kClick,
++  kTypeText,
++  kPressKey,
++  kScroll,
++  kHover,
++  kSelectOption,
++  kClear,
++  kDrag,
++  kDropFile,
+   kUnsupportedPageAction,
+ };
+ 
+@@ -46,6 +59,10 @@ enum class AgentErrorCode {
+   kStaleTarget,
+   kBrowserShuttingDown,
+   kInvalidTarget,
++  kInvalidPageInput,
++  kFrameRestricted,
++  kVerificationFailed,
++  kRepeatedAction,
+ };
+ 
+ struct AgentTarget {
+@@ -59,6 +76,105 @@ struct AgentTarget {
+   tabs::TabHandle tab_handle;
+ };
+ 
++// Identifies a specific frame within a page target. All fields are data-only
++// hints; implementation plans must re-resolve and validate the live frame
++// before use (D-07, D-09, D-11). Does not promise durable identity across
++// navigation or renderer process changes.
++struct AgentFrameTarget {
++  AgentFrameTarget();
++  AgentFrameTarget(const AgentFrameTarget&);
++  AgentFrameTarget& operator=(const AgentFrameTarget&);
++  ~AgentFrameTarget();
++
++  std::optional<std::string> document_token;
++  std::optional<int32_t> render_process_id;
++  std::optional<int32_t> render_frame_routing_id;
++};
++
++// Identifies a specific element within a resolved frame for action routes.
++// Refs/selectors are untrusted, per-snapshot, per-frame data (D-06, D-07,
++// D-22); mutating actions must re-resolve and re-validate at action time.
++struct AgentElementTarget {
++  AgentElementTarget();
++  AgentElementTarget(const AgentElementTarget&);
++  AgentElementTarget& operator=(const AgentElementTarget&);
++  ~AgentElementTarget();
++
++  std::optional<std::string> element_ref;
++  std::optional<std::string> selector;
++  std::optional<std::string> accessible_name;
++};
++
++// Parameters shared by safe page actions: click, type_text, press_key,
++// scroll, hover, select_option, clear, drag, and drop_file (D-17, D-18).
++struct AgentPageActionRequest {
++  AgentPageActionRequest();
++  AgentPageActionRequest(const AgentPageActionRequest&);
++  AgentPageActionRequest& operator=(const AgentPageActionRequest&);
++  ~AgentPageActionRequest();
++
++  AgentFrameTarget frame;
++  AgentElementTarget element;
++  std::optional<std::string> text;
++  std::optional<std::string> key;
++  std::optional<std::string> option_value;
++  std::optional<int> scroll_delta_x;
++  std::optional<int> scroll_delta_y;
++  std::vector<std::string> drop_file_tokens;
++};
++
++// Bounds page-read output for read_page, get_dom_snapshot, and
++// get_page_snapshot routes (D-08). Truncation must be deterministic and
++// reported via AgentPageResult::truncated / omitted_count.
++struct AgentPageReadOptions {
++  AgentPageReadOptions();
++  AgentPageReadOptions(const AgentPageReadOptions&);
++  AgentPageReadOptions& operator=(const AgentPageReadOptions&);
++  ~AgentPageReadOptions();
++
++  size_t max_chars = 0;
++  size_t max_nodes = 0;
++  bool compact = false;
++};
++
++// Page-route request payload. Carried on AgentRouteRequest::page_request so
++// page content stays separate from the browser-level route fields (D-01,
++// D-02).
++struct AgentPageRequest {
++  AgentPageRequest();
++  AgentPageRequest(const AgentPageRequest&);
++  AgentPageRequest& operator=(const AgentPageRequest&);
++  ~AgentPageRequest();
++
++  AgentFrameTarget frame;
++  AgentPageReadOptions read_options;
++  AgentPageActionRequest action;
++  std::optional<std::string> javascript;
++  bool javascript_permission_granted = false;
++  bool verify_mutation = false;
++};
++
++// Page-route result payload. Carried on AgentRouteResult::page_result.
++// Content fields here (visible_text, dom_snapshot_json,
++// compact_snapshot_json, javascript_value_json, change_report_json) must
++// never be copied into AgentRouteAuditRecord metadata (D-02, D-24).
++struct AgentPageResult {
++  AgentPageResult();
++  AgentPageResult(const AgentPageResult&);
++  AgentPageResult& operator=(const AgentPageResult&);
++  ~AgentPageResult();
++
++  std::string visible_text;
++  std::string dom_snapshot_json;
++  std::string compact_snapshot_json;
++  std::string javascript_value_json;
++  std::string javascript_error;
++  std::string change_report_json;
++  bool truncated = false;
++  bool verification_succeeded = false;
++  size_t omitted_count = 0;
++};
++
+ struct AgentRouteRequest {
+   AgentRouteRequest();
+   AgentRouteRequest(const AgentRouteRequest&);
+@@ -69,6 +185,7 @@ struct AgentRouteRequest {
+   std::string session_id;
+   AgentTarget target;
+   std::optional<GURL> url;
++  std::optional<AgentPageRequest> page_request;
+ };
+ 
+ struct AgentRouteResult {
+@@ -89,6 +206,7 @@ struct AgentRouteResult {
+   base::TimeDelta elapsed;
+   std::vector<std::string> changed_state;
+   AgentTarget target;
++  std::optional<AgentPageResult> page_result;
+ };
+ 
+ std::optional<AgentRouteName> AgentRouteNameFromString(
+diff --git a/chrome/browser/prometheus/prometheus_agent_route_unittest.cc b/chrome/browser/prometheus/prometheus_agent_route_unittest.cc
+index 18ec2ab992..f7bfaed5da 100644
+--- a/chrome/browser/prometheus/prometheus_agent_route_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_agent_route_unittest.cc
+@@ -28,9 +28,35 @@ TEST(PrometheusAgentRouteTest, ParsesKnownRouteStrings) {
+             *AgentRouteNameFromString("open_prometheus_control_panel"));
+ }
+ 
++TEST(PrometheusAgentRouteTest, ParsesPageReadRouteStrings) {
++  EXPECT_EQ(AgentRouteName::kReadPage, *AgentRouteNameFromString("read_page"));
++  EXPECT_EQ(AgentRouteName::kGetDomSnapshot,
++            *AgentRouteNameFromString("get_dom_snapshot"));
++  EXPECT_EQ(AgentRouteName::kGetPageSnapshot,
++            *AgentRouteNameFromString("get_page_snapshot"));
++}
++
++TEST(PrometheusAgentRouteTest, ParsesPageActionRouteStrings) {
++  EXPECT_EQ(AgentRouteName::kExecuteJs,
++            *AgentRouteNameFromString("execute_js"));
++  EXPECT_EQ(AgentRouteName::kClick, *AgentRouteNameFromString("click"));
++  EXPECT_EQ(AgentRouteName::kTypeText,
++            *AgentRouteNameFromString("type_text"));
++  EXPECT_EQ(AgentRouteName::kPressKey,
++            *AgentRouteNameFromString("press_key"));
++  EXPECT_EQ(AgentRouteName::kScroll, *AgentRouteNameFromString("scroll"));
++  EXPECT_EQ(AgentRouteName::kHover, *AgentRouteNameFromString("hover"));
++  EXPECT_EQ(AgentRouteName::kSelectOption,
++            *AgentRouteNameFromString("select_option"));
++  EXPECT_EQ(AgentRouteName::kClear, *AgentRouteNameFromString("clear"));
++  EXPECT_EQ(AgentRouteName::kDrag, *AgentRouteNameFromString("drag"));
++  EXPECT_EQ(AgentRouteName::kDropFile,
++            *AgentRouteNameFromString("drop_file"));
++}
++
+ TEST(PrometheusAgentRouteTest, RejectsUnknownRouteStrings) {
+   EXPECT_EQ(std::nullopt, AgentRouteNameFromString("read_dom"));
+-  EXPECT_EQ(std::nullopt, AgentRouteNameFromString("click"));
++  EXPECT_EQ(std::nullopt, AgentRouteNameFromString("click_element"));
+   EXPECT_EQ(std::nullopt, AgentRouteNameFromString("run_arbitrary_command"));
+ }
+ 
+@@ -66,6 +92,14 @@ TEST(PrometheusAgentRouteTest, SerializesErrorCodes) {
+             AgentErrorCodeToString(AgentErrorCode::kBrowserShuttingDown));
+   EXPECT_EQ("INVALID_TARGET",
+             AgentErrorCodeToString(AgentErrorCode::kInvalidTarget));
++  EXPECT_EQ("INVALID_PAGE_INPUT",
++            AgentErrorCodeToString(AgentErrorCode::kInvalidPageInput));
++  EXPECT_EQ("FRAME_RESTRICTED",
++            AgentErrorCodeToString(AgentErrorCode::kFrameRestricted));
++  EXPECT_EQ("VERIFICATION_FAILED",
++            AgentErrorCodeToString(AgentErrorCode::kVerificationFailed));
++  EXPECT_EQ("REPEATED_ACTION",
++            AgentErrorCodeToString(AgentErrorCode::kRepeatedAction));
+ }
+ 
+ TEST(PrometheusAgentRouteTest, SuccessResultCarriesChangedState) {
+@@ -89,6 +123,80 @@ TEST(PrometheusAgentRouteTest, FailureResultCarriesStableErrorAndRecovery) {
+   EXPECT_EQ("Switch sessions or choose an unowned tab", result.recovery);
+ }
+ 
++TEST(PrometheusAgentRouteTest, PageRequestIsCopyableAndCarriesActionFields) {
++  AgentPageRequest page_request;
++  page_request.frame.document_token = "frame-token";
++  page_request.read_options.max_chars = 4096;
++  page_request.read_options.max_nodes = 512;
++  page_request.read_options.compact = true;
++  page_request.action.element.element_ref = "ref-1";
++  page_request.action.element.selector = "#submit";
++  page_request.action.text = "hello";
++  page_request.action.drop_file_tokens = {"token-a", "token-b"};
++  page_request.javascript = "document.title";
++  page_request.javascript_permission_granted = true;
++  page_request.verify_mutation = true;
++
++  AgentPageRequest copy = page_request;
++
++  EXPECT_EQ("frame-token", *copy.frame.document_token);
++  EXPECT_EQ(4096u, copy.read_options.max_chars);
++  EXPECT_EQ(512u, copy.read_options.max_nodes);
++  EXPECT_TRUE(copy.read_options.compact);
++  EXPECT_EQ("ref-1", *copy.action.element.element_ref);
++  EXPECT_EQ("#submit", *copy.action.element.selector);
++  EXPECT_EQ("hello", *copy.action.text);
++  ASSERT_EQ(2u, copy.action.drop_file_tokens.size());
++  EXPECT_EQ("token-a", copy.action.drop_file_tokens[0]);
++  EXPECT_EQ("document.title", *copy.javascript);
++  EXPECT_TRUE(copy.javascript_permission_granted);
++  EXPECT_TRUE(copy.verify_mutation);
++}
++
++TEST(PrometheusAgentRouteTest, PageResultIsCopyableAndCarriesBoundedOutput) {
++  AgentPageResult page_result;
++  page_result.visible_text = "Example page";
++  page_result.dom_snapshot_json = "{\"nodes\":[]}";
++  page_result.compact_snapshot_json = "{\"actions\":[]}";
++  page_result.javascript_value_json = "null";
++  page_result.javascript_error = "";
++  page_result.change_report_json = "{\"changed\":false}";
++  page_result.truncated = true;
++  page_result.verification_succeeded = false;
++  page_result.omitted_count = 12;
++
++  AgentPageResult copy = page_result;
++
++  EXPECT_EQ("Example page", copy.visible_text);
++  EXPECT_EQ("{\"nodes\":[]}", copy.dom_snapshot_json);
++  EXPECT_EQ("{\"actions\":[]}", copy.compact_snapshot_json);
++  EXPECT_EQ("null", copy.javascript_value_json);
++  EXPECT_EQ("{\"changed\":false}", copy.change_report_json);
++  EXPECT_TRUE(copy.truncated);
++  EXPECT_FALSE(copy.verification_succeeded);
++  EXPECT_EQ(12u, copy.omitted_count);
++}
++
++TEST(PrometheusAgentRouteTest,
++     RouteRequestAndResultCarryOptionalPagePayloads) {
++  AgentRouteRequest request;
++  request.route_name = AgentRouteName::kReadPage;
++  request.page_request = AgentPageRequest();
++  request.page_request->read_options.max_chars = 2048;
++
++  EXPECT_TRUE(request.page_request.has_value());
++  EXPECT_EQ(2048u, request.page_request->read_options.max_chars);
++
++  AgentRouteResult result = AgentRouteResult::Success({"visible_text_returned"});
++  result.page_result = AgentPageResult();
++  result.page_result->visible_text = "content";
++
++  EXPECT_TRUE(result.page_result.has_value());
++  EXPECT_EQ("content", result.page_result->visible_text);
++  ASSERT_EQ(1u, result.changed_state.size());
++  EXPECT_EQ("visible_text_returned", result.changed_state[0]);
++}
++
+ }  // namespace
+ 
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+
