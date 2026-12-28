@@ -5,10 +5,10 @@ milestone_name: Chromium Engine Migration
 current_phase: 22
 current_phase_name: chrome-extension-ecosystem-and-policy
 current_plan: 5
-status: executing
-stopped_at: Completed 22-04-PLAN.md
-last_updated: "2026-07-30T01:10:17.590Z"
-last_activity: 2026-07-29
+status: abandoned
+stopped_at: Project archived during Phase 22 closeout
+last_updated: "2026-12-28T00:00:00.000Z"
+last_activity: 2026-12-28
 progress:
   total_phases: 14
   completed_phases: 11
@@ -18,6 +18,23 @@ progress:
 ---
 
 # Project State
+
+## Project Archived (2026-12-28)
+
+Prometheus is abandoned and work moved to FSB. See `README.md` for why.
+Everything below is kept as it stood when work stopped.
+
+- **Phases 11 to 21:** complete.
+- **Phase 22:** all code and the code review fixes are in (patches 0001 to
+  0038). `verify-phase-22.sh` has not passed since those fixes. It was tried
+  three times on 2026-11-24. The first run failed to compile because the
+  Xcode SDK link it needed was gone, the second could not find `rg`, and the
+  third was stopped. No run got as far as a verdict on the tests.
+- **Phases 23 and 24:** never started. No build was released.
+- **Patches:** the Phase 13 and Phase 18 patches were missing from this
+  repository until 2026-12-28. All 266 patches now replay onto Chromium
+  `0e8499df5172f55d0d29e2b92ef7e6a704529578` to the exact final source tree,
+  `1db0b88605c30f35d01eb63fafe0438ab0805f24`.
 
 ## Project Reference
 
@@ -44,7 +61,7 @@ Plan: 5 of 5
 **Completed Phases:** 11
 **Current Plan:** 5
 **Total Plans in Phase:** 5
-**Status:** Executing Phase 22 (Plan 22-05 partial — see Blockers)
+**Status:** Abandoned 2026-12-28 during Phase 22 closeout
 **Progress:** [██████████] 99%
 **Last Activity:** 2026-07-29
 **Last Activity Description:** Plan 22-05 Task 1 complete (retained built-app
@@ -451,7 +468,9 @@ remaining plan and is in progress.
 
 ## Blockers and Deferred Items
 
-- Blocker: Phase 22 Plan 05 is partially complete. Task 1 (retained RED
+- Resolved 2026-08-10: the disable toggle blocker described next was found and
+  fixed. See `.planning/debug/resolved/extension-disable-toggle-noop.md`.
+- Former blocker: Phase 22 Plan 05 is partially complete. Task 1 (retained RED
   contract) is done and verified. Task 2 is partial: the developer-private
   manager-caller integration and native install/inspect/reload are verified
   end to end against a synthesized test binary, but the disable stage's
@@ -473,14 +492,10 @@ remaining plan and is in progress.
 
 ## Session
 
-**Last Date:** 2026-08-31
-**Stopped At:** Session resumed; proceeding with Phase 22 code-review remediation
+**Last Date:** 2026-12-28
+**Stopped At:** Project archived
 **Resume File:** .planning/phases/22-chrome-extension-ecosystem-and-policy/22-REVIEW.md
 
 ## Operator Next Step
 
-Resume 22-05-PLAN.md Task 2: root-cause why the built-app extension smoke's
-disable-toggle click does not produce an observed `ExtensionRegistryObserver`
-unload, extend the controller browser test through `kComplete`, build
-`smoke-phase-22-extensions.sh` against the real `Prometheus.app`, then
-execute Tasks 3-4. Phase 22 remains `not_ready` until 22-05 fully completes.
+None. The project is archived.

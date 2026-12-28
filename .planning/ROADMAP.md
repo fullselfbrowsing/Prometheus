@@ -3,11 +3,11 @@
 ## Milestones
 
 - Complete **v1.0 MVP** — Phases 1-10 (shipped 2026-06-17; archived under `.planning/milestones/`)
-- Active **v2.0 Chromium Engine Migration** — Phases 11-24
+- Abandoned **v2.0 Chromium Engine Migration** — Phases 11-24 (stopped 2026-12-28 during Phase 22)
 
 ## v2.0 Chromium Engine Migration
 
-**Status:** In progress — Phase 21 is complete; Phase 22 remains planned and `not_ready`.
+**Status:** Abandoned 2026-12-28. Phases 11-21 are complete, Phase 22 has its code but never passed its final gate after review, and Phases 23-24 never started.
 
 ## Milestone Thesis
 
@@ -565,12 +565,12 @@ Plans:
 | 19. MCP Bridge and Multi-Agent Runtime Compatibility | v2.0 | 7/7 | Complete    | 2026-07-13 |
 | 20. FSB Runtime, Providers, Vault, Memory, Logs, and Control Panel | v2.0 | 14/14 | Complete    | 2026-07-20 |
 | 21. Supervision, Pairing, and Remote Control | v2.0 | 26/26 | Complete | 2026-07-25 |
-| 22. Chrome Extension Ecosystem and Policy | v2.0 | 4/5 | In Progress|  |
-| 23. Migration Parity, Security Hardening, and De-Falkon Gate | v2.0 | 0 | Planned | — |
-| 24. Packaging, Release Validation, and Handoff | v2.0 | 0 | Planned | — |
+| 22. Chrome Extension Ecosystem and Policy | v2.0 | 4/5 | Abandoned | — |
+| 23. Migration Parity, Security Hardening, and De-Falkon Gate | v2.0 | 0 | Never started | — |
+| 24. Packaging, Release Validation, and Handoff | v2.0 | 0 | Never started | — |
 
 **Totals:** 14 phases, 11 complete; 92 of 92 existing v2.0 plans summarized.
-Phase 21 is complete. Phase 22 remains planned and `not_ready`.
+Phase 21 is complete. The project was archived during Phase 22.
 
 ## Future Work Beyond Current Milestone
 

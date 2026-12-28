@@ -1,6 +1,6 @@
 # Milestones
 
-## v2.0 Chromium Engine Migration (Active: started 2026-06-17)
+## v2.0 Chromium Engine Migration (Abandoned: 2026-06-17 to 2026-12-28)
 
 **Planned phases:** 14 phases (Phases 11-24)
 **Scope:** Preserve v1 Falkon/Prometheus source and product decisions, retire Falkon as the active implementation, check out/build Chromium, and rebuild Prometheus on Chromium-native UI, WebUI, agent-control, MCP, runtime, supervision, extension, validation, and packaging primitives.
@@ -23,11 +23,9 @@
 - `.context/falkon-preservation/falkon-prometheus-v1.bundle`
 - `.context/falkon-preservation/patches/`
 
-**Status:** Phases 11-19 complete. External stdio MCP compatibility is verified
-without a bundled agent CLI, terminal, alternate engine, prompt provisioner, or
-third-party runtime. Phase 20 is current and ready for autonomous discussion
-and planning of the live FSB runtime, providers, vault, memory, logs,
-diagnostics, and control-panel data.
+**Status:** Abandoned on 2026-12-28. Phases 11-21 are complete. Phase 22 has its
+code and review fixes, but its final gate never passed after them. Phases 23-24
+never started, and no build was released. Work moved to FSB.
 
 ---
 

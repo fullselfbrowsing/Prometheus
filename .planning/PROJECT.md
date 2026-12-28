@@ -12,11 +12,13 @@ Agents get fast, precise, auditable control of the whole browser through DOM/nat
 
 ## Current State
 
+**Archived on 2026-12-28.** Prometheus is abandoned and work moved to FSB. The rest of this document is kept as it stood when work stopped. See `STATE.md` for where each phase ended.
+
 **Shipped: v1.0 MVP (2026-06-17)** — all 10 phases, 51 plans complete on the Falkon/QtWebEngine bootstrap implementation.
 
 v1.0 delivered the Prometheus product identity with the "Powered by FSB" affiliation; a native agent command router with surface adapters, permissioned JS execution, and DOM/page reads; FSB-compatible MCP tooling with multi-agent ownership, typed errors, and visual-session fields; native FSB runtime surfaces (side panel, providers, autopilot, logs, memory/site guides, secure vault); PhantomStream-style supervision, safe pairing, and a local macOS validation package; compact Safari-style chrome with advanced tab management; a native FSB-Plus control center with a release-gated feature parity matrix; an offline Font Awesome Free icon system with Poppins/Space Mono brand fonts and warm dark/light themes; and a Prometheus start page.
 
-**Active: v2.0 Chromium Engine Migration (started 2026-06-17).** Phases 11-19 are complete: the Falkon reference is preserved, Chromium builds and launches from a pinned baseline, Prometheus identity/design/browser shells are ported, and the native agent service now has verified sessions, ownership, page reads/actions, exact-document mutation readback, an authenticated loopback gateway, and a dependency-free external stdio MCP bridge. Phase 20 is current and owns live task runtime, providers, vault, memory/site guides, logs, diagnostics, and control-panel data. No phase bundles an agent CLI, terminal, alternate engine, prompt provisioner, or third-party runtime.
+**Abandoned: v2.0 Chromium Engine Migration (2026-06-17 to 2026-12-28).** As of July 2026, Phases 11-19 were complete: the Falkon reference is preserved, Chromium builds and launches from a pinned baseline, Prometheus identity/design/browser shells are ported, and the native agent service now has verified sessions, ownership, page reads/actions, exact-document mutation readback, an authenticated loopback gateway, and a dependency-free external stdio MCP bridge. Phase 20 is current and owns live task runtime, providers, vault, memory/site guides, logs, diagnostics, and control-panel data. No phase bundles an agent CLI, terminal, alternate engine, prompt provisioner, or third-party runtime.
 
 ## Current Milestone: v2.0 Chromium Engine Migration
 
@@ -166,4 +168,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-07-13 after Phase 19 verification and the Phase 20 transition*
+*Last updated: 2026-12-28, when the project was archived*
