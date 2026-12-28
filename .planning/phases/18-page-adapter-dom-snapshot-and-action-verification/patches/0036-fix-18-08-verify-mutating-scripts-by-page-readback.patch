@@ -1,0 +1,717 @@
+From a1ad6fcf3ad81ea7f260bbb35680c1b1dc9bec43 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 13:27:04 -0500
+Subject: [PATCH 36/38] fix(18-08): verify mutating scripts by page readback
+
+---
+ chrome/browser/prometheus/BUILD.gn            |   1 +
+ .../prometheus/prometheus_page_adapter.cc     |   8 +
+ .../prometheus/prometheus_page_js_executor.cc | 337 +++++++++++++++++-
+ .../prometheus/prometheus_page_js_executor.h  |  38 +-
+ .../prometheus_page_js_executor_unittest.cc   |  74 ++++
+ chrome/common/prometheus_render_frame.mojom   |   2 +-
+ .../prometheus_render_frame_observer.cc       |   2 -
+ .../prometheus_render_frame_observer.h        |   1 -
+ 8 files changed, 450 insertions(+), 13 deletions(-)
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 1af82cd7d0..c483b889e6 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -151,6 +151,7 @@ source_set("prometheus_page_adapter") {
+     "//components/optimization_guide/proto:optimization_guide_proto",
+     "//components/tabs:public",
+     "//content/public/browser",
++    "//crypto",
+     "//mojo/public/cpp/bindings",
+     "//services/network/public/mojom",
+     "//url",
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.cc b/chrome/browser/prometheus/prometheus_page_adapter.cc
+index 58398140a7..f3eeb70b48 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter.cc
+@@ -73,6 +73,14 @@ std::optional<chrome::mojom::PrometheusActionKind> ActionKindForRoute(
+ PrometheusPageAdapter::PrometheusPageAdapter() = default;
+ PrometheusPageAdapter::~PrometheusPageAdapter() {
+   weak_factory_.InvalidateWeakPtrs();
++  auto js_executors = std::move(in_flight_js_executors_);
++  for (auto& [executor_id, executor] : js_executors) {
++    static_cast<void>(executor_id);
++    executor->Cancel(AgentRouteResult::Failure(
++        AgentErrorCode::kBrowserShuttingDown,
++        "The browser stopped while JavaScript execution was pending",
++        "Reconnect and retry execute_js on a fresh page target"));
++  }
+   auto operations = std::move(in_flight_action_operations_);
+   for (auto& [operation_id, operation] : operations) {
+     static_cast<void>(operation_id);
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.cc b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+index d0babd2411..5946732641 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor.cc
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+@@ -4,25 +4,36 @@
+ 
+ #include "chrome/browser/prometheus/prometheus_page_js_executor.h"
+ 
++#include <optional>
+ #include <utility>
+ 
+ #include "base/check.h"
++#include "base/containers/span.h"
+ #include "base/functional/bind.h"
++#include "base/json/json_writer.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
++#include "base/values.h"
+ #include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "chrome/browser/prometheus/prometheus_page_snapshot.h"
++#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "crypto/hash.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
++#include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+ 
+ namespace prometheus {
+ 
+ namespace {
+ 
+ constexpr base::TimeDelta kScriptExecutionTimeout = base::Seconds(10);
++constexpr base::TimeDelta kPageStateCaptureTimeout = base::Seconds(10);
+ constexpr size_t kMaxScriptErrorBytes = 512;
++constexpr size_t kVerificationSnapshotMaxNodes = 500;
++constexpr size_t kVerificationSnapshotMaxChars = 200000;
+ constexpr char kGenericScriptError[] =
+     "Script produced no convertible result or threw an exception";
+ 
+@@ -34,6 +45,94 @@ std::string BoundScriptError(std::string error_message) {
+       base::TruncateUTF8ToByteSize(error_message, kMaxScriptErrorBytes));
+ }
+ 
++std::string BuildMutationReport(std::string changed_state,
++                                PrometheusWaitResult wait_result,
++                                std::optional<bool> document_changed,
++                                bool verification_succeeded) {
++  std::string readback_state = "unavailable";
++  if (wait_result.target_gone) {
++    readback_state = "target_gone";
++  } else if (wait_result.timed_out) {
++    readback_state = "timed_out";
++  } else if (!wait_result.settled) {
++    readback_state = "not_settled";
++  } else if (document_changed.value_or(false)) {
++    readback_state = "page_snapshot_changed";
++  } else if (document_changed.has_value()) {
++    readback_state = "no_verified_change";
++  }
++
++  base::DictValue report;
++  report.Set("changed_state", std::move(changed_state));
++  report.Set("document_changed", document_changed.value_or(false));
++  report.Set("readback_state", std::move(readback_state));
++  report.Set("settled", wait_result.settled);
++  report.Set("verification_scope", "bounded_page_snapshot");
++  report.Set("verification_succeeded", verification_succeeded);
++  return base::WriteJson(report).value_or("{}");
++}
++
++void SetMutationReport(AgentRouteResult* result,
++                       std::string changed_state,
++                       PrometheusWaitResult wait_result,
++                       std::optional<bool> document_changed,
++                       bool verification_succeeded,
++                       AgentPageResult page_result) {
++  result->changed_state = {changed_state};
++  page_result.verification_succeeded = verification_succeeded;
++  page_result.change_report_json =
++      BuildMutationReport(std::move(changed_state), wait_result,
++                          document_changed, verification_succeeded);
++  result->page_result = std::move(page_result);
++}
++
++std::optional<std::string> BuildPageStateFingerprint(
++    optimization_guide::AIPageContentResultOrError page_content_result) {
++  if (!page_content_result.has_value()) {
++    return std::nullopt;
++  }
++  const optimization_guide::proto::AnnotatedPageContent& page_content =
++      page_content_result.value().proto;
++  if (!page_content.has_main_frame_data() ||
++      !page_content.main_frame_data().has_document_identifier() ||
++      page_content.main_frame_data()
++          .document_identifier()
++          .serialized_token()
++          .empty()) {
++    return std::nullopt;
++  }
++
++  bool truncated = false;
++  size_t omitted_count = 0;
++  const std::string bounded_snapshot = BuildSnapshotJson(
++      page_content,
++      page_content.main_frame_data().document_identifier().serialized_token(),
++      /*compact=*/false, kVerificationSnapshotMaxNodes,
++      kVerificationSnapshotMaxChars, &truncated, &omitted_count);
++  return std::string(
++      base::as_string_view(crypto::hash::Sha256(bounded_snapshot)));
++}
++
++void FinishPageStateCapture(
++    base::OnceCallback<void(std::optional<std::string>)> callback,
++    optimization_guide::AIPageContentResultOrError page_content_result) {
++  std::move(callback).Run(
++      BuildPageStateFingerprint(std::move(page_content_result)));
++}
++
++AgentRouteResult PageStateCaptureFailure(std::string message,
++                                         std::string changed_state) {
++  AgentRouteResult result = VerificationFailed(
++      std::move(message),
++      "Inspect the current page state and retry execute_js with a fresh "
++      "target");
++  AgentPageResult page_result;
++  SetMutationReport(&result, std::move(changed_state), PrometheusWaitResult(),
++                    std::nullopt,
++                    /*verification_succeeded=*/false, std::move(page_result));
++  return result;
++}
++
+ }  // namespace
+ 
+ AgentRouteResult MapPrometheusScriptResult(
+@@ -64,7 +163,7 @@ PrometheusPageJsExecutor::~PrometheusPageJsExecutor() = default;
+ void PrometheusPageJsExecutor::Execute(
+     content::RenderFrameHost* frame,
+     const std::string& script,
+-    bool expects_mutation,
++    bool verify_mutation,
+     base::OnceCallback<void(AgentRouteResult)> callback) {
+   CHECK(!callback_);
+   callback_ = std::move(callback);
+@@ -74,17 +173,87 @@ void PrometheusPageJsExecutor::Execute(
+   }
+ 
+   target_document_ = frame->GetWeakDocumentPtr();
++  script_ = script;
++  verify_mutation_ = verify_mutation;
+   Observe(content::WebContents::FromRenderFrameHost(frame));
++
++  if (verify_mutation_) {
++    stage_ = Stage::kCapturingBaseline;
++    timeout_timer_.Start(
++        FROM_HERE, kPageStateCaptureTimeout,
++        base::BindOnce(&PrometheusPageJsExecutor::OnStageTimeout,
++                       base::RetainedRef(this)));
++    RequestPageState(
++        base::BindOnce(&PrometheusPageJsExecutor::OnBaselineCaptured,
++                       base::RetainedRef(this)));
++    return;
++  }
++
++  DispatchScript();
++}
++
++void PrometheusPageJsExecutor::Cancel(AgentRouteResult result) {
++  Complete(std::move(result));
++}
++
++void PrometheusPageJsExecutor::RequestPageState(
++    base::OnceCallback<void(std::optional<std::string>)> callback) {
++  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
++  content::WebContents* web_contents =
++      frame ? content::WebContents::FromRenderFrameHost(frame) : nullptr;
++  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive() ||
++      !web_contents || web_contents->IsBeingDestroyed()) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++
++  auto options = optimization_guide::ActionableAIPageContentOptions(
++      /*on_critical_path=*/true);
++  options->include_same_site_only = true;
++  optimization_guide::GetAIPageContent(
++      web_contents, std::move(options),
++      base::BindOnce(&FinishPageStateCapture, std::move(callback)));
++}
++
++void PrometheusPageJsExecutor::OnBaselineCaptured(
++    std::optional<std::string> fingerprint) {
++  if (!callback_ || stage_ != Stage::kCapturingBaseline) {
++    return;
++  }
++  timeout_timer_.Stop();
++  if (!target_document_.AsRenderFrameHostIfValid()) {
++    Complete(StaleDocumentFailure());
++    return;
++  }
++  if (!fingerprint.has_value()) {
++    Complete(PageStateCaptureFailure(
++        "Could not capture page state before script execution",
++        "verification_failed"));
++    return;
++  }
++  baseline_fingerprint_ = std::move(*fingerprint);
++  DispatchScript();
++}
++
++void PrometheusPageJsExecutor::DispatchScript() {
++  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
++  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive()) {
++    Complete(StaleDocumentFailure());
++    return;
++  }
++
++  stage_ = Stage::kExecutingScript;
+   frame->GetRemoteAssociatedInterfaces()->GetInterface(&remote_);
+   remote_.set_disconnect_handler(base::BindOnce(
+       &PrometheusPageJsExecutor::OnDisconnected, base::RetainedRef(this)));
+   timeout_timer_.Start(FROM_HERE, kScriptExecutionTimeout,
+-                       base::BindOnce(&PrometheusPageJsExecutor::OnTimeout,
++                       base::BindOnce(&PrometheusPageJsExecutor::OnStageTimeout,
+                                       base::RetainedRef(this)));
+   remote_->ExecuteScript(
+-      base::UTF8ToUTF16(script), expects_mutation,
++      base::UTF8ToUTF16(script_),
+       base::BindOnce(&PrometheusPageJsExecutor::OnScriptResult,
+                      base::RetainedRef(this)));
++  script_.clear();
+ }
+ 
+ void PrometheusPageJsExecutor::DidStartNavigation(
+@@ -96,24 +265,116 @@ void PrometheusPageJsExecutor::DidStartNavigation(
+       target_document_.AsRenderFrameHostIfValid();
+   if (!target_frame || navigation_handle->GetFrameTreeNodeId() ==
+                            target_frame->GetFrameTreeNodeId()) {
+-    Complete(StaleDocumentFailure());
++    Complete(pending_script_result_.has_value()
++                 ? PendingMutationTargetGoneFailure()
++                 : StaleDocumentFailure());
+   }
+ }
+ 
+ void PrometheusPageJsExecutor::OnScriptResult(
+     chrome::mojom::PrometheusScriptResultPtr script_result) {
++  if (!callback_ || stage_ != Stage::kExecutingScript) {
++    return;
++  }
+   if (!target_document_.AsRenderFrameHostIfValid()) {
+     Complete(StaleDocumentFailure());
+     return;
+   }
+-  Complete(MapPrometheusScriptResult(std::move(script_result)));
++
++  timeout_timer_.Stop();
++  if (remote_.is_bound()) {
++    remote_.set_disconnect_handler(base::OnceClosure());
++  }
++  remote_.reset();
++
++  AgentRouteResult result = MapPrometheusScriptResult(std::move(script_result));
++  if (!result.ok || !verify_mutation_) {
++    Complete(std::move(result));
++    return;
++  }
++
++  pending_script_result_ = std::move(result);
++  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
++  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive()) {
++    Complete(PendingMutationTargetGoneFailure());
++    return;
++  }
++  stage_ = Stage::kWaitingForSettlement;
++  waiter_ = std::make_unique<PrometheusPageWaiter>();
++  waiter_->Wait(frame, base::BindOnce(&PrometheusPageJsExecutor::OnWaitComplete,
++                                      base::RetainedRef(this)));
+ }
+ 
+-void PrometheusPageJsExecutor::OnTimeout() {
++void PrometheusPageJsExecutor::OnWaitComplete(
++    PrometheusWaitResult wait_result) {
++  waiter_.reset();
++  if (!callback_ || stage_ != Stage::kWaitingForSettlement ||
++      !pending_script_result_.has_value()) {
++    return;
++  }
++  if (!wait_result.settled) {
++    Complete(BuildMutationVerificationResult(std::move(*pending_script_result_),
++                                             wait_result, std::nullopt));
++    return;
++  }
+   if (!target_document_.AsRenderFrameHostIfValid()) {
+-    Complete(StaleDocumentFailure());
++    wait_result.target_gone = true;
++    Complete(BuildMutationVerificationResult(std::move(*pending_script_result_),
++                                             wait_result, std::nullopt));
++    return;
++  }
++
++  stage_ = Stage::kCapturingReadBack;
++  timeout_timer_.Start(FROM_HERE, kPageStateCaptureTimeout,
++                       base::BindOnce(&PrometheusPageJsExecutor::OnStageTimeout,
++                                      base::RetainedRef(this)));
++  RequestPageState(base::BindOnce(&PrometheusPageJsExecutor::OnReadBackCaptured,
++                                  base::RetainedRef(this)));
++}
++
++void PrometheusPageJsExecutor::OnReadBackCaptured(
++    std::optional<std::string> fingerprint) {
++  if (!callback_ || stage_ != Stage::kCapturingReadBack ||
++      !pending_script_result_.has_value()) {
++    return;
++  }
++  timeout_timer_.Stop();
++  if (!target_document_.AsRenderFrameHostIfValid()) {
++    Complete(PendingMutationTargetGoneFailure());
++    return;
++  }
++
++  std::optional<bool> document_changed;
++  if (fingerprint.has_value()) {
++    document_changed = *fingerprint != baseline_fingerprint_;
++  }
++  Complete(BuildMutationVerificationResult(
++      std::move(*pending_script_result_), PrometheusWaitResult{.settled = true},
++      document_changed));
++}
++
++void PrometheusPageJsExecutor::OnStageTimeout() {
++  if (!target_document_.AsRenderFrameHostIfValid()) {
++    Complete(pending_script_result_.has_value()
++                 ? PendingMutationTargetGoneFailure()
++                 : StaleDocumentFailure());
++    return;
++  }
++
++  if (stage_ == Stage::kCapturingBaseline) {
++    Complete(PageStateCaptureFailure(
++        "Page state capture timed out before script execution",
++        "verification_timeout"));
++    return;
++  }
++  if (stage_ == Stage::kCapturingReadBack &&
++      pending_script_result_.has_value()) {
++    Complete(BuildMutationVerificationResult(
++        std::move(*pending_script_result_),
++        PrometheusWaitResult{.timed_out = true}, std::nullopt));
+     return;
+   }
++
+   AgentRouteResult result = VerificationFailed(
+       "Script execution timed out",
+       "Reduce script complexity or split into smaller execute_js calls");
+@@ -122,6 +383,9 @@ void PrometheusPageJsExecutor::OnTimeout() {
+ }
+ 
+ void PrometheusPageJsExecutor::OnDisconnected() {
++  if (!callback_ || stage_ != Stage::kExecutingScript) {
++    return;
++  }
+   Complete(StaleDocumentFailure());
+ }
+ 
+@@ -130,12 +394,18 @@ void PrometheusPageJsExecutor::Complete(AgentRouteResult result) {
+     return;
+   }
+ 
++  scoped_refptr<PrometheusPageJsExecutor> keep_alive(this);
+   auto callback = std::move(callback_);
++  stage_ = Stage::kComplete;
+   if (remote_.is_bound()) {
+     remote_.set_disconnect_handler(base::OnceClosure());
+   }
+   timeout_timer_.Stop();
+   remote_.reset();
++  waiter_.reset();
++  script_.clear();
++  baseline_fingerprint_.clear();
++  pending_script_result_.reset();
+   Observe(nullptr);
+   std::move(callback).Run(std::move(result));
+ }
+@@ -150,4 +420,57 @@ AgentRouteResult PrometheusPageJsExecutor::StaleDocumentFailure() const {
+   return result;
+ }
+ 
++AgentRouteResult PrometheusPageJsExecutor::PendingMutationTargetGoneFailure()
++    const {
++  if (!pending_script_result_.has_value()) {
++    return StaleDocumentFailure();
++  }
++  return BuildMutationVerificationResult(
++      *pending_script_result_, PrometheusWaitResult{.target_gone = true},
++      std::nullopt);
++}
++
++// static
++AgentRouteResult PrometheusPageJsExecutor::BuildMutationVerificationResult(
++    AgentRouteResult script_result,
++    PrometheusWaitResult wait_result,
++    std::optional<bool> document_changed) {
++  AgentPageResult page_result =
++      script_result.page_result.value_or(AgentPageResult());
++  AgentRouteResult result;
++  std::string changed_state;
++  bool verification_succeeded = false;
++
++  if (wait_result.target_gone) {
++    result = StaleFrame(
++        "Target page disappeared during JavaScript mutation verification",
++        "Request a fresh page target before retrying execute_js");
++    changed_state = "stale_target";
++  } else if (wait_result.timed_out) {
++    result = VerificationFailed(
++        "JavaScript mutation verification timed out",
++        "Inspect the current page state before retrying execute_js");
++    changed_state = "verification_timeout";
++  } else if (!wait_result.settled || !document_changed.has_value()) {
++    result = VerificationFailed(
++        "JavaScript mutation read-back could not verify the page state",
++        "Inspect the current page state before retrying execute_js");
++    changed_state = "verification_failed";
++  } else if (!*document_changed) {
++    result = VerificationFailed(
++        "Script completed but no page change could be verified",
++        "Inspect the page state or retry without declaring a mutation");
++    changed_state = "no_verified_change";
++  } else {
++    result = std::move(script_result);
++    changed_state = "js_mutation_verified";
++    verification_succeeded = true;
++  }
++
++  SetMutationReport(&result, std::move(changed_state), wait_result,
++                    document_changed, verification_succeeded,
++                    std::move(page_result));
++  return result;
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.h b/chrome/browser/prometheus/prometheus_page_js_executor.h
+index 5b3f29285a..44209da8fa 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor.h
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.h
+@@ -5,12 +5,15 @@
+ #ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_JS_EXECUTOR_H_
+ #define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_JS_EXECUTOR_H_
+ 
++#include <memory>
++#include <optional>
+ #include <string>
+ 
+ #include "base/functional/callback.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/prometheus/prometheus_agent_route.h"
++#include "chrome/browser/prometheus/prometheus_page_waiter.h"
+ #include "chrome/common/prometheus_render_frame.mojom.h"
+ #include "content/public/browser/weak_document_ptr.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -42,9 +45,12 @@ class PrometheusPageJsExecutor
+ 
+   void Execute(content::RenderFrameHost* frame,
+                const std::string& script,
+-               bool expects_mutation,
++               bool verify_mutation,
+                base::OnceCallback<void(AgentRouteResult)> callback);
+ 
++  // Ends a pending operation through the same exactly-once completion path.
++  void Cancel(AgentRouteResult result);
++
+  private:
+   friend class base::RefCounted<PrometheusPageJsExecutor>;
+   friend class PrometheusPageJsExecutorTestPeer;
+@@ -54,14 +60,42 @@ class PrometheusPageJsExecutor
+   // content::WebContentsObserver:
+   void DidStartNavigation(
+       content::NavigationHandle* navigation_handle) override;
++
++  enum class Stage {
++    kIdle,
++    kCapturingBaseline,
++    kExecutingScript,
++    kWaitingForSettlement,
++    kCapturingReadBack,
++    kComplete,
++  };
++
++  void RequestPageState(
++      base::OnceCallback<void(std::optional<std::string>)> callback);
++  void OnBaselineCaptured(std::optional<std::string> fingerprint);
++  void DispatchScript();
+   void OnScriptResult(chrome::mojom::PrometheusScriptResultPtr script_result);
+-  void OnTimeout();
++  void OnWaitComplete(PrometheusWaitResult wait_result);
++  void OnReadBackCaptured(std::optional<std::string> fingerprint);
++  void OnStageTimeout();
+   void OnDisconnected();
+   void Complete(AgentRouteResult result);
+   AgentRouteResult StaleDocumentFailure() const;
++  AgentRouteResult PendingMutationTargetGoneFailure() const;
++
++  static AgentRouteResult BuildMutationVerificationResult(
++      AgentRouteResult script_result,
++      PrometheusWaitResult wait_result,
++      std::optional<bool> document_changed);
+ 
+   content::WeakDocumentPtr target_document_;
++  std::string script_;
++  std::string baseline_fingerprint_;
++  bool verify_mutation_ = false;
++  Stage stage_ = Stage::kIdle;
++  std::optional<AgentRouteResult> pending_script_result_;
+   mojo::AssociatedRemote<chrome::mojom::PrometheusRenderFrame> remote_;
++  std::unique_ptr<PrometheusPageWaiter> waiter_;
+   base::OneShotTimer timeout_timer_;
+   base::OnceCallback<void(AgentRouteResult)> callback_;
+ };
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+index c595f65908..8e70eb8f46 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+@@ -4,8 +4,11 @@
+ 
+ #include "chrome/browser/prometheus/prometheus_page_js_executor.h"
+ 
++#include <optional>
+ #include <string>
++#include <utility>
+ 
++#include "base/json/json_reader.h"
+ #include "base/test/bind.h"
+ #include "chrome/browser/prometheus/prometheus_page_adapter.h"
+ #include "chrome/common/prometheus_render_frame.mojom.h"
+@@ -42,6 +45,13 @@ class PrometheusPageJsExecutorTestPeer {
+       const PrometheusPageJsExecutor& executor) {
+     return executor.StaleDocumentFailure();
+   }
++
++  static AgentRouteResult VerifyMutation(AgentRouteResult script_result,
++                                         PrometheusWaitResult wait_result,
++                                         std::optional<bool> document_changed) {
++    return PrometheusPageJsExecutor::BuildMutationVerificationResult(
++        std::move(script_result), wait_result, document_changed);
++  }
+ };
+ 
+ namespace {
+@@ -55,6 +65,12 @@ AgentRouteRequest ExecuteJsRequest(std::string script, bool permission) {
+   return request;
+ }
+ 
++AgentRouteResult SuccessfulScriptResult() {
++  AgentRouteResult result = AgentRouteResult::Success({"js_executed"});
++  result.page_result.emplace().javascript_value_json = "\"sensitive value\"";
++  return result;
++}
++
+ TEST(PrometheusPageJsExecutorTest, RejectsMissingPermission) {
+   AgentRouteResult result = PrometheusPageAdapterJsTestPeer::Validate(
+       ExecuteJsRequest("document.title", /*permission=*/false),
+@@ -130,5 +146,63 @@ TEST(PrometheusPageJsExecutorTest, StaleFailureIncludesJavascriptError) {
+   EXPECT_FALSE(result.page_result->javascript_error.empty());
+ }
+ 
++TEST(PrometheusPageJsExecutorTest, VerifiedMutationReturnsBoundedReport) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::VerifyMutation(
++      SuccessfulScriptResult(), PrometheusWaitResult{.settled = true}, true);
++
++  ASSERT_TRUE(result.ok) << result.message;
++  ASSERT_EQ(1u, result.changed_state.size());
++  EXPECT_EQ("js_mutation_verified", result.changed_state[0]);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_TRUE(result.page_result->verification_succeeded);
++  EXPECT_EQ("\"sensitive value\"", result.page_result->javascript_value_json);
++  EXPECT_EQ(std::string::npos,
++            result.page_result->change_report_json.find("sensitive value"));
++  std::optional<base::DictValue> report = base::JSONReader::ReadDict(
++      result.page_result->change_report_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(report.has_value());
++  EXPECT_TRUE(report->FindBool("document_changed").value_or(false));
++  EXPECT_EQ("bounded_page_snapshot", *report->FindString("verification_scope"));
++}
++
++TEST(PrometheusPageJsExecutorTest, NoVerifiedMutationIsExplicitFailure) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::VerifyMutation(
++      SuccessfulScriptResult(), PrometheusWaitResult{.settled = true}, false);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  ASSERT_EQ(1u, result.changed_state.size());
++  EXPECT_EQ("no_verified_change", result.changed_state[0]);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->verification_succeeded);
++  EXPECT_EQ("\"sensitive value\"", result.page_result->javascript_value_json);
++}
++
++TEST(PrometheusPageJsExecutorTest, MutationWaitTimeoutIsTypedFailure) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::VerifyMutation(
++      SuccessfulScriptResult(), PrometheusWaitResult{.timed_out = true},
++      std::nullopt);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  ASSERT_EQ(1u, result.changed_state.size());
++  EXPECT_EQ("verification_timeout", result.changed_state[0]);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->verification_succeeded);
++}
++
++TEST(PrometheusPageJsExecutorTest, MissingReadBackIsTypedFailure) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::VerifyMutation(
++      SuccessfulScriptResult(), PrometheusWaitResult{.settled = true},
++      std::nullopt);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  ASSERT_EQ(1u, result.changed_state.size());
++  EXPECT_EQ("verification_failed", result.changed_state[0]);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->verification_succeeded);
++}
++
+ }  // namespace
+ }  // namespace prometheus
+diff --git a/chrome/common/prometheus_render_frame.mojom b/chrome/common/prometheus_render_frame.mojom
+index aa4b159b7a..9061a97422 100644
+--- a/chrome/common/prometheus_render_frame.mojom
++++ b/chrome/common/prometheus_render_frame.mojom
+@@ -34,7 +34,7 @@ struct PrometheusActionResult {
+ 
+ // Frame-associated renderer operations used by the Prometheus page adapter.
+ interface PrometheusRenderFrame {
+-  ExecuteScript(mojo_base.mojom.String16 script, bool expects_mutation)
++  ExecuteScript(mojo_base.mojom.String16 script)
+       => (PrometheusScriptResult result);
+   PerformAction(PrometheusActionKind kind,
+                 string element_ref,
+diff --git a/chrome/renderer/prometheus_render_frame_observer.cc b/chrome/renderer/prometheus_render_frame_observer.cc
+index ac7e73d294..2d84a12174 100644
+--- a/chrome/renderer/prometheus_render_frame_observer.cc
++++ b/chrome/renderer/prometheus_render_frame_observer.cc
+@@ -53,9 +53,7 @@ PrometheusRenderFrameObserver::~PrometheusRenderFrameObserver() = default;
+ 
+ void PrometheusRenderFrameObserver::ExecuteScript(
+     const std::u16string& script,
+-    bool expects_mutation,
+     ExecuteScriptCallback callback) {
+-  static_cast<void>(expects_mutation);
+   blink::WebLocalFrame* web_frame = render_frame()->GetWebFrame();
+   if (!web_frame) {
+     std::move(callback).Run(ScriptFailure(kScriptFailureMessage));
+diff --git a/chrome/renderer/prometheus_render_frame_observer.h b/chrome/renderer/prometheus_render_frame_observer.h
+index 29e1d5c1d4..5cf8cd4310 100644
+--- a/chrome/renderer/prometheus_render_frame_observer.h
++++ b/chrome/renderer/prometheus_render_frame_observer.h
+@@ -38,7 +38,6 @@ class PrometheusRenderFrameObserver
+ 
+   // chrome::mojom::PrometheusRenderFrame:
+   void ExecuteScript(const std::u16string& script,
+-                     bool expects_mutation,
+                      ExecuteScriptCallback callback) override;
+   void PerformAction(chrome::mojom::PrometheusActionKind kind,
+                      const std::string& element_ref,
+-- 
+2.54.0 (Apple Git-157)
+

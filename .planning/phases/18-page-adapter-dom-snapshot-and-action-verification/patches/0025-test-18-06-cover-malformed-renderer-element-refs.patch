@@ -1,0 +1,95 @@
+From 6252dd01ae2b0519e12d44cda0d05825f55a5bdf Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:05:08 -0500
+Subject: [PATCH 25/38] test(18-06): cover malformed renderer element refs
+
+- add a focused renderer unit-test binary for dispatcher parsing
+- verify last-separator parsing and reject empty malformed or nonpositive refs
+---
+ chrome/renderer/BUILD.gn                      | 22 ++++++++++++
+ .../prometheus_action_dispatcher_unittest.cc  | 36 +++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+ create mode 100644 chrome/renderer/prometheus_action_dispatcher_unittest.cc
+
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index dbd97c1ae5..ace675f2a4 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -15,6 +15,7 @@ import("//extensions/buildflags/buildflags.gni")
+ import("//media/media_options.gni")
+ import("//pdf/features.gni")
+ import("//testing/libfuzzer/fuzzer_test.gni")
++import("//testing/test.gni")
+ import("//third_party/widevine/cdm/widevine.gni")
+ import("//tools/grit/grit_rule.gni")
+ 
+@@ -414,3 +415,24 @@ static_library("renderer") {
+     ]
+   }
+ }
++
++test("prometheus_action_dispatcher_unittests") {
++  sources = [
++    "prometheus_action_dispatcher.cc",
++    "prometheus_action_dispatcher.h",
++    "prometheus_action_dispatcher_unittest.cc",
++  ]
++
++  deps = [
++    "//base",
++    "//chrome/common:mojo_bindings",
++    "//content/public/renderer",
++    "//content/test:run_all_unittests",
++    "//testing/gtest",
++    "//third_party/blink/public:blink",
++    "//ui/events:dom_keycode_converter",
++    "//ui/events:events_base",
++    "//ui/gfx/geometry",
++    "//ui/latency",
++  ]
++}
+diff --git a/chrome/renderer/prometheus_action_dispatcher_unittest.cc b/chrome/renderer/prometheus_action_dispatcher_unittest.cc
+new file mode 100644
+index 0000000000..a040efb943
+--- /dev/null
++++ b/chrome/renderer/prometheus_action_dispatcher_unittest.cc
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/renderer/prometheus_action_dispatcher.h"
++
++#include <optional>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace prometheus {
++
++TEST(PrometheusActionDispatcherTest, ParsesDocumentScopedElementRef) {
++  EXPECT_EQ(42, PrometheusActionDispatcher::ParseDomNodeIdForTesting(
++                    "document-token:42"));
++  EXPECT_EQ(7, PrometheusActionDispatcher::ParseDomNodeIdForTesting(
++                   "token:with:separator:7"));
++}
++
++TEST(PrometheusActionDispatcherTest, RejectsMalformedElementRef) {
++  EXPECT_EQ(std::nullopt,
++            PrometheusActionDispatcher::ParseDomNodeIdForTesting("no-colon"));
++  EXPECT_EQ(std::nullopt,
++            PrometheusActionDispatcher::ParseDomNodeIdForTesting(":12"));
++  EXPECT_EQ(std::nullopt,
++            PrometheusActionDispatcher::ParseDomNodeIdForTesting("token:"));
++  EXPECT_EQ(std::nullopt,
++            PrometheusActionDispatcher::ParseDomNodeIdForTesting(
++                "token:not-a-number"));
++  EXPECT_EQ(std::nullopt,
++            PrometheusActionDispatcher::ParseDomNodeIdForTesting("token:0"));
++  EXPECT_EQ(std::nullopt,
++            PrometheusActionDispatcher::ParseDomNodeIdForTesting("token:-1"));
++}
++
++}  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,94 @@
+From b44860772e8b5136cd3e438b1180b8a214e5fb15 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:20:23 -0500
+Subject: [PATCH 12/38] test(18-03): cover read page ownership and internal
+ denial
+
+- reject cross-session reads with TAB_NOT_OWNED
+- block Prometheus internal pages before extraction
+- verify failed read audits contain no page payload
+---
+ .../prometheus_page_adapter_browsertest.cc    | 69 +++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index 5dce454964..8d1a5749d9 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -159,4 +159,73 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+             audit.changed_state[0].find("Prometheus visible text fixture"));
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ReadPageRequiresOwnedTab) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_a = CreateSession("Read page owner");
++  const std::string session_b = CreateSession("Read page other session");
++  ASSERT_FALSE(session_a.empty());
++  ASSERT_FALSE(session_b.empty());
++
++  const GURL read_page_url = FixtureUrl("read_page.html");
++  content::TestNavigationObserver observer(read_page_url);
++  observer.StartWatchingNewWebContents();
++
++  AgentRouteRequest open_request = Request(AgentRouteName::kOpenTab, session_a);
++  open_request.url = read_page_url;
++  AgentRouteResult open_result = Execute(open_request);
++  ASSERT_TRUE(open_result.ok) << open_result.message;
++  observer.Wait();
++
++  tabs::TabInterface* target_tab = open_result.target.tab_handle.Get();
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest read_request =
++      Request(AgentRouteName::kReadPage, session_b);
++  read_request.target = TargetFor(target_tab);
++  AgentRouteResult read_result = Execute(read_request);
++
++  EXPECT_FALSE(read_result.ok);
++  EXPECT_EQ(AgentErrorCode::kTabNotOwned, read_result.error_code);
++  EXPECT_FALSE(read_result.page_result.has_value());
++
++  const std::vector<AgentRouteAuditRecord> records =
++      service().audit_log_for_testing().GetRecentRecordsForTesting();
++  ASSERT_FALSE(records.empty());
++  const AgentRouteAuditRecord& audit = records.back();
++  EXPECT_EQ(AgentRouteName::kReadPage, audit.route_name);
++  EXPECT_EQ(AgentErrorCode::kTabNotOwned, audit.error_code);
++  EXPECT_TRUE(audit.changed_state.empty());
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ReadPageBlocksInternalPage) {
++  const std::string session_id = CreateSession("Internal page read test");
++  ASSERT_FALSE(session_id.empty());
++
++  AgentRouteResult open_result =
++      Execute(Request(AgentRouteName::kOpenPrometheusNewTab, session_id));
++  ASSERT_TRUE(open_result.ok) << open_result.message;
++  tabs::TabInterface* target_tab = open_result.target.tab_handle.Get();
++  ASSERT_TRUE(target_tab);
++  ASSERT_TRUE(content::WaitForLoadStop(target_tab->GetContents()));
++
++  AgentRouteRequest read_request =
++      Request(AgentRouteName::kReadPage, session_id);
++  read_request.target = TargetFor(target_tab);
++  AgentRouteResult read_result = Execute(read_request);
++
++  EXPECT_FALSE(read_result.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, read_result.error_code);
++  EXPECT_FALSE(read_result.page_result.has_value());
++
++  const std::vector<AgentRouteAuditRecord> records =
++      service().audit_log_for_testing().GetRecentRecordsForTesting();
++  ASSERT_FALSE(records.empty());
++  const AgentRouteAuditRecord& audit = records.back();
++  EXPECT_EQ(AgentRouteName::kReadPage, audit.route_name);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, audit.error_code);
++  EXPECT_TRUE(audit.changed_state.empty());
++}
++
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

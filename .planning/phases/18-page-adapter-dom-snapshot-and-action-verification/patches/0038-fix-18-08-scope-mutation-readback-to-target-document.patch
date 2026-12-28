@@ -1,0 +1,541 @@
+From caae2f6a810255b78ec2c3599071149003e43df9 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 13:44:07 -0500
+Subject: [PATCH 38/38] fix(18-08): scope mutation readback to target document
+
+---
+ .../prometheus_page_adapter_browsertest.cc    | 69 ++++++++++++++++
+ .../prometheus/prometheus_page_js_executor.cc | 82 ++++++++++++++-----
+ .../prometheus/prometheus_page_js_executor.h  |  2 +
+ .../prometheus/prometheus_page_snapshot.cc    | 72 ++++++++++++++--
+ .../prometheus/prometheus_page_snapshot.h     | 13 +++
+ .../prometheus_page_snapshot_unittest.cc      | 52 ++++++++++++
+ 6 files changed, 261 insertions(+), 29 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index 77de2795bc..e348641c30 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -786,6 +786,43 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        "Verified mutation");
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsVerifiesChildDocumentMutation) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript child mutation verification");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab =
++      OpenFixture("same_origin_frame.html", session_id);
++  ASSERT_TRUE(target_tab);
++  content::RenderFrameHost* child = content::ChildFrameAt(
++      target_tab->GetContents()->GetPrimaryMainFrame(), 0);
++  ASSERT_TRUE(child);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->frame = FrameTargetFor(child);
++  request.page_request->javascript =
++      "document.querySelector('#prometheus-child-input').value = "
++      "'verified child'; 'child mutation complete'";
++  request.page_request->javascript_permission_granted = true;
++  request.page_request->verify_mutation = true;
++  AgentRouteResult result = Execute(request);
++
++  ASSERT_TRUE(result.ok) << result.message;
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_TRUE(result.page_result->verification_succeeded);
++  EXPECT_EQ("\"child mutation complete\"",
++            result.page_result->javascript_value_json);
++  EXPECT_EQ("verified child",
++            content::EvalJs(child,
++                            "document.querySelector("
++                            "'#prometheus-child-input').value"));
++  ExpectLastAuditState(AgentRouteName::kExecuteJs, "js_mutation_verified",
++                       "verified child");
++}
++
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        ExecuteJsReportsNoVerifiedChange) {
+   ASSERT_TRUE(embedded_test_server()->Start());
+@@ -817,6 +854,37 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        "querySelectorAll");
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsMutationVerificationTimesOutDuringScript) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript mutation timeout");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript =
++      "document.querySelector('h1').textContent = 'pending forever'; "
++      "new Promise(() => {})";
++  request.page_request->javascript_permission_granted = true;
++  request.page_request->verify_mutation = true;
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  EXPECT_TRUE(result.changed_state.empty());
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->verification_succeeded);
++  EXPECT_TRUE(result.page_result->javascript_value_json.empty());
++  EXPECT_EQ("Script execution timed out", result.page_result->javascript_error);
++  EXPECT_TRUE(result.page_result->change_report_json.empty());
++  ExpectLastAuditError(AgentRouteName::kExecuteJs,
++                       AgentErrorCode::kVerificationFailed);
++}
++
+ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        ExecuteJsSurfacesScriptFailure) {
+   ASSERT_TRUE(embedded_test_server()->Start());
+@@ -898,6 +966,7 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+   request.page_request->javascript =
+       "new Promise(resolve => setTimeout(() => resolve('late'), 1000))";
+   request.page_request->javascript_permission_granted = true;
++  request.page_request->verify_mutation = true;
+ 
+   base::test::TestFuture<AgentRouteResult> future;
+   service().ExecuteRoute(browser(), request, future.GetCallback());
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.cc b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+index 5946732641..4daece0fcc 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor.cc
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+@@ -87,10 +87,24 @@ void SetMutationReport(AgentRouteResult* result,
+ }
+ 
+ std::optional<std::string> BuildPageStateFingerprint(
++    std::string target_document_token,
++    content::WeakDocumentPtr target_document,
+     optimization_guide::AIPageContentResultOrError page_content_result) {
+   if (!page_content_result.has_value()) {
+     return std::nullopt;
+   }
++  content::RenderFrameHost* target_frame =
++      target_document.AsRenderFrameHostIfValid();
++  const auto target_document_entry =
++      page_content_result.value().document_identifiers.find(
++          target_document_token);
++  if (!target_frame ||
++      target_document_entry ==
++          page_content_result.value().document_identifiers.end() ||
++      target_document_entry->second.AsRenderFrameHostIfValid() !=
++          target_frame) {
++    return std::nullopt;
++  }
+   const optimization_guide::proto::AnnotatedPageContent& page_content =
+       page_content_result.value().proto;
+   if (!page_content.has_main_frame_data() ||
+@@ -104,20 +118,26 @@ std::optional<std::string> BuildPageStateFingerprint(
+ 
+   bool truncated = false;
+   size_t omitted_count = 0;
+-  const std::string bounded_snapshot = BuildSnapshotJson(
++  std::optional<std::string> bounded_snapshot = BuildDocumentSnapshotJson(
+       page_content,
+       page_content.main_frame_data().document_identifier().serialized_token(),
+-      /*compact=*/false, kVerificationSnapshotMaxNodes,
++      target_document_token, /*compact=*/false, kVerificationSnapshotMaxNodes,
+       kVerificationSnapshotMaxChars, &truncated, &omitted_count);
++  if (!bounded_snapshot.has_value()) {
++    return std::nullopt;
++  }
+   return std::string(
+-      base::as_string_view(crypto::hash::Sha256(bounded_snapshot)));
++      base::as_string_view(crypto::hash::Sha256(*bounded_snapshot)));
+ }
+ 
+ void FinishPageStateCapture(
++    std::string target_document_token,
++    content::WeakDocumentPtr target_document,
+     base::OnceCallback<void(std::optional<std::string>)> callback,
+     optimization_guide::AIPageContentResultOrError page_content_result) {
+-  std::move(callback).Run(
+-      BuildPageStateFingerprint(std::move(page_content_result)));
++  std::move(callback).Run(BuildPageStateFingerprint(
++      std::move(target_document_token), std::move(target_document),
++      std::move(page_content_result)));
+ }
+ 
+ AgentRouteResult PageStateCaptureFailure(std::string message,
+@@ -173,6 +193,14 @@ void PrometheusPageJsExecutor::Execute(
+   }
+ 
+   target_document_ = frame->GetWeakDocumentPtr();
++  std::optional<std::string> target_document_token =
++      optimization_guide::DocumentIdentifierUserData::GetDocumentIdentifier(
++          frame->GetGlobalFrameToken());
++  if (!target_document_token.has_value()) {
++    Complete(StaleDocumentFailure());
++    return;
++  }
++  target_document_token_ = std::move(*target_document_token);
+   script_ = script;
+   verify_mutation_ = verify_mutation;
+   Observe(content::WebContents::FromRenderFrameHost(frame));
+@@ -198,11 +226,10 @@ void PrometheusPageJsExecutor::Cancel(AgentRouteResult result) {
+ 
+ void PrometheusPageJsExecutor::RequestPageState(
+     base::OnceCallback<void(std::optional<std::string>)> callback) {
+-  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
+-  content::WebContents* web_contents =
++  content::RenderFrameHost* frame = LiveTargetFrame();
++  content::WebContents* target_web_contents =
+       frame ? content::WebContents::FromRenderFrameHost(frame) : nullptr;
+-  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive() ||
+-      !web_contents || web_contents->IsBeingDestroyed()) {
++  if (!frame || !target_web_contents) {
+     std::move(callback).Run(std::nullopt);
+     return;
+   }
+@@ -211,8 +238,22 @@ void PrometheusPageJsExecutor::RequestPageState(
+       /*on_critical_path=*/true);
+   options->include_same_site_only = true;
+   optimization_guide::GetAIPageContent(
+-      web_contents, std::move(options),
+-      base::BindOnce(&FinishPageStateCapture, std::move(callback)));
++      target_web_contents, std::move(options),
++      base::BindOnce(&FinishPageStateCapture, target_document_token_,
++                     target_document_, std::move(callback)));
++}
++
++content::RenderFrameHost* PrometheusPageJsExecutor::LiveTargetFrame() const {
++  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
++  content::WebContents* observed_web_contents = web_contents();
++  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive() ||
++      !observed_web_contents || observed_web_contents->IsBeingDestroyed() ||
++      observed_web_contents->IsCrashed() ||
++      content::WebContents::FromRenderFrameHost(frame) !=
++          observed_web_contents) {
++    return nullptr;
++  }
++  return frame;
+ }
+ 
+ void PrometheusPageJsExecutor::OnBaselineCaptured(
+@@ -221,7 +262,7 @@ void PrometheusPageJsExecutor::OnBaselineCaptured(
+     return;
+   }
+   timeout_timer_.Stop();
+-  if (!target_document_.AsRenderFrameHostIfValid()) {
++  if (!LiveTargetFrame()) {
+     Complete(StaleDocumentFailure());
+     return;
+   }
+@@ -236,8 +277,8 @@ void PrometheusPageJsExecutor::OnBaselineCaptured(
+ }
+ 
+ void PrometheusPageJsExecutor::DispatchScript() {
+-  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
+-  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive()) {
++  content::RenderFrameHost* frame = LiveTargetFrame();
++  if (!frame) {
+     Complete(StaleDocumentFailure());
+     return;
+   }
+@@ -276,7 +317,7 @@ void PrometheusPageJsExecutor::OnScriptResult(
+   if (!callback_ || stage_ != Stage::kExecutingScript) {
+     return;
+   }
+-  if (!target_document_.AsRenderFrameHostIfValid()) {
++  if (!LiveTargetFrame()) {
+     Complete(StaleDocumentFailure());
+     return;
+   }
+@@ -294,8 +335,8 @@ void PrometheusPageJsExecutor::OnScriptResult(
+   }
+ 
+   pending_script_result_ = std::move(result);
+-  content::RenderFrameHost* frame = target_document_.AsRenderFrameHostIfValid();
+-  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive()) {
++  content::RenderFrameHost* frame = LiveTargetFrame();
++  if (!frame) {
+     Complete(PendingMutationTargetGoneFailure());
+     return;
+   }
+@@ -317,7 +358,7 @@ void PrometheusPageJsExecutor::OnWaitComplete(
+                                              wait_result, std::nullopt));
+     return;
+   }
+-  if (!target_document_.AsRenderFrameHostIfValid()) {
++  if (!LiveTargetFrame()) {
+     wait_result.target_gone = true;
+     Complete(BuildMutationVerificationResult(std::move(*pending_script_result_),
+                                              wait_result, std::nullopt));
+@@ -339,7 +380,7 @@ void PrometheusPageJsExecutor::OnReadBackCaptured(
+     return;
+   }
+   timeout_timer_.Stop();
+-  if (!target_document_.AsRenderFrameHostIfValid()) {
++  if (!LiveTargetFrame()) {
+     Complete(PendingMutationTargetGoneFailure());
+     return;
+   }
+@@ -354,7 +395,7 @@ void PrometheusPageJsExecutor::OnReadBackCaptured(
+ }
+ 
+ void PrometheusPageJsExecutor::OnStageTimeout() {
+-  if (!target_document_.AsRenderFrameHostIfValid()) {
++  if (!LiveTargetFrame()) {
+     Complete(pending_script_result_.has_value()
+                  ? PendingMutationTargetGoneFailure()
+                  : StaleDocumentFailure());
+@@ -405,6 +446,7 @@ void PrometheusPageJsExecutor::Complete(AgentRouteResult result) {
+   waiter_.reset();
+   script_.clear();
+   baseline_fingerprint_.clear();
++  target_document_token_.clear();
+   pending_script_result_.reset();
+   Observe(nullptr);
+   std::move(callback).Run(std::move(result));
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.h b/chrome/browser/prometheus/prometheus_page_js_executor.h
+index 44209da8fa..3733c8b0a3 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor.h
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.h
+@@ -72,6 +72,7 @@ class PrometheusPageJsExecutor
+ 
+   void RequestPageState(
+       base::OnceCallback<void(std::optional<std::string>)> callback);
++  content::RenderFrameHost* LiveTargetFrame() const;
+   void OnBaselineCaptured(std::optional<std::string> fingerprint);
+   void DispatchScript();
+   void OnScriptResult(chrome::mojom::PrometheusScriptResultPtr script_result);
+@@ -89,6 +90,7 @@ class PrometheusPageJsExecutor
+       std::optional<bool> document_changed);
+ 
+   content::WeakDocumentPtr target_document_;
++  std::string target_document_token_;
+   std::string script_;
+   std::string baseline_fingerprint_;
+   bool verify_mutation_ = false;
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot.cc b/chrome/browser/prometheus/prometheus_page_snapshot.cc
+index f2f565c869..143a87adf0 100644
+--- a/chrome/browser/prometheus/prometheus_page_snapshot.cc
++++ b/chrome/browser/prometheus/prometheus_page_snapshot.cc
+@@ -309,15 +309,21 @@ base::DictValue NodeToValue(const PrometheusSnapshotNode& node) {
+ 
+ class SnapshotWalker {
+  public:
+-  SnapshotWalker(bool compact, size_t max_nodes)
++  SnapshotWalker(bool compact,
++                 size_t max_nodes,
++                 std::optional<std::string> document_filter = std::nullopt)
+       : compact_(compact),
+         max_nodes_(max_nodes),
+         max_traversal_nodes_(
+-            std::min(kMaximumTraversalNodes,
+-                     std::max<size_t>(100,
+-                                      max_nodes > kMaximumTraversalNodes / 8
+-                                          ? kMaximumTraversalNodes
+-                                          : max_nodes * 8))) {}
++            document_filter.has_value()
++                ? kMaximumTraversalNodes
++                : std::min(
++                      kMaximumTraversalNodes,
++                      std::max<size_t>(100,
++                                       max_nodes > kMaximumTraversalNodes / 8
++                                           ? kMaximumTraversalNodes
++                                           : max_nodes * 8))),
++        document_filter_(std::move(document_filter)) {}
+ 
+   void Walk(const ContentNode& content_node, std::string_view document_token) {
+     if (visited_nodes_ >= max_traversal_nodes_) {
+@@ -326,6 +332,11 @@ class SnapshotWalker {
+       return;
+     }
+     ++visited_nodes_;
++    const bool document_in_scope = !document_filter_.has_value() ||
++                                   document_token == document_filter_.value();
++    if (document_filter_.has_value() && document_in_scope) {
++      target_document_seen_ = true;
++    }
+ 
+     if (!content_node.has_content_attributes()) {
+       for (const ContentNode& child : content_node.children_nodes()) {
+@@ -341,7 +352,9 @@ class SnapshotWalker {
+ 
+     const ContentAttributes& attributes = content_node.content_attributes();
+     PrometheusSnapshotNode node = BuildNode(attributes, document_token);
+-    const bool emit = !compact_ || IsCompactNode(attributes, node);
++    const bool frame_restricted = node.frame_restricted;
++    const bool emit =
++        document_in_scope && (!compact_ || IsCompactNode(attributes, node));
+     if (emit) {
+       if (nodes_.size() < max_nodes_) {
+         nodes_.push_back(std::move(node));
+@@ -349,11 +362,11 @@ class SnapshotWalker {
+         truncated_ = true;
+         ++omitted_count_;
+       }
+-    } else {
++    } else if (document_in_scope) {
+       ++omitted_count_;
+     }
+ 
+-    if (node.frame_restricted) {
++    if (frame_restricted) {
+       return;
+     }
+ 
+@@ -386,14 +399,17 @@ class SnapshotWalker {
+   std::vector<PrometheusSnapshotNode> TakeNodes() { return std::move(nodes_); }
+   bool truncated() const { return truncated_; }
+   size_t omitted_count() const { return omitted_count_; }
++  bool target_document_seen() const { return target_document_seen_; }
+ 
+  private:
+   const bool compact_;
+   const size_t max_nodes_;
+   const size_t max_traversal_nodes_;
++  const std::optional<std::string> document_filter_;
+   std::vector<PrometheusSnapshotNode> nodes_;
+   size_t visited_nodes_ = 0;
+   bool truncated_ = false;
++  bool target_document_seen_ = false;
+   size_t omitted_count_ = 0;
+ };
+ 
+@@ -480,6 +496,44 @@ std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
+                           out_omitted_count);
+ }
+ 
++std::optional<std::string> BuildDocumentSnapshotJson(
++    const AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    const std::string& target_document_token,
++    bool compact,
++    size_t max_nodes,
++    size_t max_chars,
++    bool* out_truncated,
++    size_t* out_omitted_count) {
++  CHECK(out_truncated);
++  CHECK(out_omitted_count);
++  *out_truncated = false;
++  *out_omitted_count = 0;
++  if (!page_content.has_root_node() || target_document_token.empty()) {
++    return std::nullopt;
++  }
++
++  std::string primary_token = primary_document_token;
++  if (primary_token.empty() && page_content.has_main_frame_data() &&
++      page_content.main_frame_data().has_document_identifier()) {
++    primary_token =
++        page_content.main_frame_data().document_identifier().serialized_token();
++  }
++  const size_t effective_max_nodes =
++      max_nodes > 0
++          ? max_nodes
++          : (compact ? kDefaultCompactMaxNodes : kDefaultFullMaxNodes);
++  SnapshotWalker walker(compact, effective_max_nodes, target_document_token);
++  walker.Walk(page_content.root_node(), primary_token);
++  if (!walker.target_document_seen()) {
++    return std::nullopt;
++  }
++  *out_truncated = walker.truncated();
++  *out_omitted_count = walker.omitted_count();
++  return SerializeBounded(NodesToValue(walker.TakeNodes()), max_chars,
++                          out_truncated, out_omitted_count);
++}
++
+ const ContentNode* ResolveSnapshotNodeRef(
+     const AnnotatedPageContent& page_content,
+     std::string_view ref,
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot.h b/chrome/browser/prometheus/prometheus_page_snapshot.h
+index aa43df6c99..287a8517e7 100644
+--- a/chrome/browser/prometheus/prometheus_page_snapshot.h
++++ b/chrome/browser/prometheus/prometheus_page_snapshot.h
+@@ -58,6 +58,19 @@ std::string BuildSnapshotJson(
+     bool* out_truncated,
+     size_t* out_omitted_count);
+ 
++// Builds the bounded projection for exactly one document in a multi-frame
++// APC. Returns null when that document token is absent instead of silently
++// falling back to the primary document.
++std::optional<std::string> BuildDocumentSnapshotJson(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    const std::string& target_document_token,
++    bool compact,
++    size_t max_nodes,
++    size_t max_chars,
++    bool* out_truncated,
++    size_t* out_omitted_count);
++
+ // Applies both node and serialized-byte bounds. The minimum returned JSON
+ // envelope is the two-byte empty array, even when `max_chars` is smaller.
+ std::string BuildSnapshotJson(
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc b/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc
+index a0031fbd68..1666547881 100644
+--- a/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc
+@@ -176,6 +176,58 @@ TEST(PrometheusPageSnapshotTest, EncodesAndResolvesDocumentScopedRefs) {
+                                             &resolved_document));
+ }
+ 
++TEST(PrometheusPageSnapshotTest, DocumentProjectionExcludesOtherFrames) {
++  AnnotatedPageContent page_content = MakePageContent();
++  ContentNode* parent_heading =
++      AddNode(page_content.mutable_root_node(), 2,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_HEADING);
++  parent_heading->mutable_content_attributes()->set_label("parent before");
++  ContentNode* iframe =
++      AddNode(page_content.mutable_root_node(), 3,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
++  iframe->mutable_content_attributes()
++      ->mutable_iframe_data()
++      ->mutable_frame_data()
++      ->mutable_document_identifier()
++      ->set_serialized_token("child-doc");
++  ContentNode* child = AddNode(
++      iframe, 42, optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL);
++  auto* child_form =
++      child->mutable_content_attributes()->mutable_form_control_data();
++  child_form->set_field_name("child-field");
++  child_form->set_field_value("before");
++
++  bool truncated = false;
++  size_t omitted_count = 0;
++  std::optional<std::string> child_before = BuildDocumentSnapshotJson(
++      page_content, "main-doc", "child-doc", /*compact=*/false,
++      /*max_nodes=*/20, /*max_chars=*/20000, &truncated, &omitted_count);
++  ASSERT_TRUE(child_before.has_value());
++  EXPECT_EQ(std::string::npos, child_before->find("parent before"));
++
++  parent_heading->mutable_content_attributes()->set_label("parent after");
++  std::optional<std::string> child_after_parent_change =
++      BuildDocumentSnapshotJson(page_content, "main-doc", "child-doc",
++                                /*compact=*/false, /*max_nodes=*/20,
++                                /*max_chars=*/20000, &truncated,
++                                &omitted_count);
++  ASSERT_TRUE(child_after_parent_change.has_value());
++  EXPECT_EQ(*child_before, *child_after_parent_change);
++
++  child_form->set_field_value("after");
++  std::optional<std::string> child_after_own_change = BuildDocumentSnapshotJson(
++      page_content, "main-doc", "child-doc",
++      /*compact=*/false, /*max_nodes=*/20,
++      /*max_chars=*/20000, &truncated, &omitted_count);
++  ASSERT_TRUE(child_after_own_change.has_value());
++  EXPECT_NE(*child_before, *child_after_own_change);
++  EXPECT_FALSE(
++      BuildDocumentSnapshotJson(page_content, "main-doc", "missing-doc",
++                                /*compact=*/false, /*max_nodes=*/20,
++                                /*max_chars=*/20000, &truncated, &omitted_count)
++          .has_value());
++}
++
+ TEST(PrometheusPageSnapshotTest, RejectsForgedTokenForPopupNodeId) {
+   AnnotatedPageContent page_content = MakePageContent();
+   auto* popup = page_content.mutable_popup_window();
+-- 
+2.54.0 (Apple Git-157)
+

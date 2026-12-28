@@ -1,0 +1,673 @@
+From af13d126e7f92b151b969a935da0e35ef383dadc Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 09:02:32 -0500
+Subject: [PATCH 24/38] feat(18-06): dispatch verified renderer page actions
+
+- resolve connected document refs within the exact renderer frame
+- reject hidden disabled readonly and unsupported targets before dispatch
+- execute mouse keyboard form select and scroll actions via public Blink APIs
+- guard every reentrant action boundary with renderer liveness checks
+---
+ chrome/common/prometheus_render_frame.mojom   |  18 +-
+ chrome/renderer/BUILD.gn                      |   3 +
+ .../renderer/prometheus_action_dispatcher.cc  | 578 +++++++++++++++++-
+ 3 files changed, 587 insertions(+), 12 deletions(-)
+
+diff --git a/chrome/common/prometheus_render_frame.mojom b/chrome/common/prometheus_render_frame.mojom
+index c8356d63c5..aa4b159b7a 100644
+--- a/chrome/common/prometheus_render_frame.mojom
++++ b/chrome/common/prometheus_render_frame.mojom
+@@ -12,14 +12,18 @@ struct PrometheusScriptResult {
+   string error_message;
+ };
+ 
++// Unknown or future values map to kUnknown so untrusted requests receive a
++// stable action failure instead of closing the associated interface.
++[Extensible]
+ enum PrometheusActionKind {
+-  kClick,
+-  kHover,
+-  kTypeText,
+-  kClear,
+-  kSelectOption,
+-  kScroll,
+-  kPressKey,
++  [Default] kUnknown = 0,
++  kClick = 1,
++  kHover = 2,
++  kTypeText = 3,
++  kClear = 4,
++  kSelectOption = 5,
++  kScroll = 6,
++  kPressKey = 7,
+ };
+ 
+ struct PrometheusActionResult {
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index 2c7db50bd6..dbd97c1ae5 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -221,7 +221,10 @@ static_library("renderer") {
+     "//third_party/libwebp",
+     "//third_party/re2",
+     "//third_party/widevine/cdm:buildflags",
++    "//ui/events:dom_keycode_converter",
++    "//ui/events:events_base",
+     "//ui/gfx/geometry",
++    "//ui/latency",
+     "//v8",
+   ]
+ 
+diff --git a/chrome/renderer/prometheus_action_dispatcher.cc b/chrome/renderer/prometheus_action_dispatcher.cc
+index c9c3f3f32b..cc44ab705e 100644
+--- a/chrome/renderer/prometheus_action_dispatcher.cc
++++ b/chrome/renderer/prometheus_action_dispatcher.cc
+@@ -4,24 +4,167 @@
+ 
+ #include "chrome/renderer/prometheus_action_dispatcher.h"
+ 
++#include <array>
++#include <optional>
++#include <string>
++#include <string_view>
+ #include <utility>
++#include <vector>
+ 
++#include "base/strings/string_number_conversions.h"
+ #include "chrome/common/prometheus_render_frame.mojom.h"
+ #include "content/public/renderer/render_frame.h"
++#include "third_party/blink/public/common/input/web_coalesced_input_event.h"
++#include "third_party/blink/public/common/input/web_input_event.h"
++#include "third_party/blink/public/common/input/web_keyboard_event.h"
++#include "third_party/blink/public/common/input/web_mouse_event.h"
++#include "third_party/blink/public/platform/web_input_event_result.h"
++#include "third_party/blink/public/platform/web_string.h"
++#include "third_party/blink/public/web/web_autofill_state.h"
++#include "third_party/blink/public/web/web_document.h"
++#include "third_party/blink/public/web/web_element.h"
++#include "third_party/blink/public/web/web_form_control_element.h"
++#include "third_party/blink/public/web/web_frame_widget.h"
++#include "third_party/blink/public/web/web_hit_test_result.h"
++#include "third_party/blink/public/web/web_local_frame.h"
++#include "third_party/blink/public/web/web_node.h"
++#include "third_party/blink/public/web/web_option_element.h"
++#include "third_party/blink/public/web/web_select_element.h"
++#include "third_party/blink/public/web/web_widget.h"
++#include "ui/events/base_event_utils.h"
++#include "ui/events/keycodes/dom/keycode_converter.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/vector2d_f.h"
++#include "ui/latency/latency_info.h"
+ 
+ namespace prometheus {
+ 
+ namespace {
+ 
+-chrome::mojom::PrometheusActionResultPtr ActionFailure(
+-    std::string error_message) {
++constexpr size_t kMaxElementRefBytes = 4096;
++constexpr size_t kMaxActionTextBytes = 20000;
++constexpr size_t kMaxOptionValueBytes = 4096;
++
++constexpr char kRefResolutionError[] =
++    "Element ref did not resolve to a live node";
++constexpr char kFrameDestroyedError[] =
++    "Target frame was destroyed during action dispatch";
++constexpr char kNoWidgetError[] = "Target frame has no input widget";
++constexpr char kSuppressedInputError[] = "Input event was suppressed";
++
++struct KeySpec {
++  std::string_view request_name;
++  ui::KeyboardCode windows_key_code;
++  std::string_view dom_code;
++  std::string_view dom_key;
++  char16_t text = 0;
++};
++
++constexpr std::array<KeySpec, 10> kSupportedKeys = {{
++    {"Enter", ui::VKEY_RETURN, "Enter", "Enter", u'\r'},
++    {"Tab", ui::VKEY_TAB, "Tab", "Tab", u'\t'},
++    {"Escape", ui::VKEY_ESCAPE, "Escape", "Escape"},
++    {"ArrowUp", ui::VKEY_UP, "ArrowUp", "ArrowUp"},
++    {"ArrowDown", ui::VKEY_DOWN, "ArrowDown", "ArrowDown"},
++    {"ArrowLeft", ui::VKEY_LEFT, "ArrowLeft", "ArrowLeft"},
++    {"ArrowRight", ui::VKEY_RIGHT, "ArrowRight", "ArrowRight"},
++    {"Backspace", ui::VKEY_BACK, "Backspace", "Backspace", u'\b'},
++    {"Delete", ui::VKEY_DELETE, "Delete", "Delete"},
++    {"Space", ui::VKEY_SPACE, "Space", " ", u' '},
++}};
++
++chrome::mojom::PrometheusActionResultPtr ActionResult(
++    bool ok,
++    std::string error_message,
++    bool value_changed) {
+   auto result = chrome::mojom::PrometheusActionResult::New();
+-  result->ok = false;
++  result->ok = ok;
+   result->error_message = std::move(error_message);
+-  result->value_changed = false;
++  result->value_changed = value_changed;
+   return result;
+ }
+ 
++chrome::mojom::PrometheusActionResultPtr ActionFailure(
++    std::string error_message) {
++  return ActionResult(false, std::move(error_message), false);
++}
++
++chrome::mojom::PrometheusActionResultPtr ActionSuccess(bool value_changed) {
++  return ActionResult(true, std::string(), value_changed);
++}
++
++blink::WebWidget* GetWidget(content::RenderFrame* render_frame) {
++  if (!render_frame) {
++    return nullptr;
++  }
++  blink::WebLocalFrame* web_frame = render_frame->GetWebFrame();
++  if (!web_frame) {
++    return nullptr;
++  }
++  blink::WebLocalFrame* local_root = web_frame->LocalRoot();
++  return local_root ? local_root->FrameWidget() : nullptr;
++}
++
++std::optional<gfx::PointF> FindUnobscuredInteractionPoint(
++    blink::WebElement element,
++    blink::WebWidget* widget) {
++  if (!widget) {
++    return std::nullopt;
++  }
++
++  const gfx::Rect visible_bounds = element.VisibleBoundsInWidget();
++  if (visible_bounds.IsEmpty()) {
++    return std::nullopt;
++  }
++
++  std::vector<gfx::Rect> candidate_rects = element.ClientRectsInWidget();
++  candidate_rects.push_back(visible_bounds);
++  for (gfx::Rect candidate : candidate_rects) {
++    candidate.InclusiveIntersect(visible_bounds);
++    if (candidate.IsEmpty()) {
++      continue;
++    }
++    const gfx::PointF point(candidate.CenterPoint());
++    blink::WebNode hit_node =
++        widget->HitTestResultAt(point).GetNodeOrPseudoNode();
++    if (!hit_node.IsNull() && element.ContainsViaFlatTree(&hit_node)) {
++      return point;
++    }
++  }
++  return std::nullopt;
++}
++
++blink::WebFormControlElement AsFormControl(blink::WebElement element) {
++  return element.DynamicTo<blink::WebFormControlElement>();
++}
++
++std::optional<KeySpec> FindKeySpec(std::string_view key) {
++  for (const KeySpec& spec : kSupportedKeys) {
++    if (spec.request_name == key) {
++      return spec;
++    }
++  }
++  return std::nullopt;
++}
++
++blink::WebKeyboardEvent MakeKeyboardEvent(blink::WebInputEvent::Type type,
++                                          const KeySpec& spec) {
++  blink::WebKeyboardEvent event(type, blink::WebInputEvent::kNoModifiers,
++                                ui::EventTimeForNow());
++  event.windows_key_code = spec.windows_key_code;
++  const ui::DomCode dom_code =
++      ui::KeycodeConverter::CodeStringToDomCode(spec.dom_code);
++  event.native_key_code =
++      ui::KeycodeConverter::DomCodeToNativeKeycode(dom_code);
++  event.dom_code = static_cast<int>(dom_code);
++  event.dom_key = ui::KeycodeConverter::KeyStringToDomKey(spec.dom_key);
++  event.text[0] = spec.text;
++  event.unmodified_text[0] = spec.text;
++  return event;
++}
++
+ }  // namespace
+ 
+ PrometheusActionDispatcher::PrometheusActionDispatcher(
+@@ -39,7 +182,432 @@ PrometheusActionDispatcher::PerformAction(
+     const std::string& option_value,
+     int32_t scroll_delta_x,
+     int32_t scroll_delta_y) {
+-  return ActionFailure("Action dispatcher is not implemented");
++  switch (kind) {
++    case chrome::mojom::PrometheusActionKind::kUnknown:
++      return ActionFailure("Unsupported action kind");
++    case chrome::mojom::PrometheusActionKind::kClick:
++      return DispatchClick(element_ref);
++    case chrome::mojom::PrometheusActionKind::kHover:
++      return DispatchHover(element_ref);
++    case chrome::mojom::PrometheusActionKind::kTypeText:
++      if (text.size() > kMaxActionTextBytes) {
++        return ActionFailure("Action text exceeds renderer limit");
++      }
++      return DispatchTypeText(element_ref, text);
++    case chrome::mojom::PrometheusActionKind::kClear:
++      return DispatchClear(element_ref);
++    case chrome::mojom::PrometheusActionKind::kSelectOption:
++      if (option_value.size() > kMaxOptionValueBytes) {
++        return ActionFailure("Option value exceeds renderer limit");
++      }
++      return DispatchSelectOption(element_ref, option_value);
++    case chrome::mojom::PrometheusActionKind::kScroll:
++      return DispatchScroll(element_ref, scroll_delta_x, scroll_delta_y);
++    case chrome::mojom::PrometheusActionKind::kPressKey:
++      return DispatchPressKey(element_ref, key);
++  }
++  return ActionFailure("Unsupported action kind");
++}
++
++// static
++std::optional<int32_t>
++PrometheusActionDispatcher::ParseDomNodeIdForTesting(
++    std::string_view element_ref) {
++  return ParseDomNodeId(element_ref);
++}
++
++// static
++std::optional<int32_t> PrometheusActionDispatcher::ParseDomNodeId(
++    std::string_view element_ref) {
++  if (element_ref.empty() || element_ref.size() > kMaxElementRefBytes) {
++    return std::nullopt;
++  }
++  const size_t separator = element_ref.rfind(':');
++  if (separator == std::string_view::npos || separator == 0 ||
++      separator + 1 >= element_ref.size()) {
++    return std::nullopt;
++  }
++
++  int32_t dom_node_id = 0;
++  if (!base::StringToInt(element_ref.substr(separator + 1), &dom_node_id) ||
++      dom_node_id <= 0) {
++    return std::nullopt;
++  }
++  return dom_node_id;
++}
++
++blink::WebNode PrometheusActionDispatcher::ResolveRef(
++    const std::string& element_ref) {
++  const std::optional<int32_t> dom_node_id = ParseDomNodeId(element_ref);
++  if (!dom_node_id.has_value() || !render_frame_) {
++    return blink::WebNode();
++  }
++
++  blink::WebLocalFrame* web_frame = render_frame_->GetWebFrame();
++  if (!web_frame) {
++    return blink::WebNode();
++  }
++
++  // The document-token prefix is mandatory snapshot syntax, but a renderer
++  // cannot authenticate that browser-issued token. The browser-side action
++  // route must re-resolve the ref against fresh APC before calling this
++  // associated interface. Here, connected-node and exact-frame ownership are
++  // the renderer authority; exact frame matching also excludes sibling frames
++  // that share a local root.
++  blink::WebNode node = blink::WebNode::FromDomNodeId(*dom_node_id);
++  if (node.IsNull() || !node.IsConnected()) {
++    return blink::WebNode();
++  }
++  blink::WebDocument document = node.GetDocument();
++  if (document.IsNull() || document.GetFrame() != web_frame) {
++    return blink::WebNode();
++  }
++  return node;
++}
++
++blink::WebElement PrometheusActionDispatcher::ResolveVisibleElement(
++    const std::string& element_ref,
++    chrome::mojom::PrometheusActionResultPtr* error) {
++  blink::WebNode node = ResolveRef(element_ref);
++  if (node.IsNull()) {
++    *error = ActionFailure(kRefResolutionError);
++    return blink::WebElement();
++  }
++
++  blink::WebElement element = node.DynamicTo<blink::WebElement>();
++  if (element.IsNull()) {
++    *error = ActionFailure("Target node is not an element");
++    return blink::WebElement();
++  }
++  if (element.VisibleBoundsInWidget().IsEmpty()) {
++    *error = ActionFailure("Target element is not visible");
++    return blink::WebElement();
++  }
++  return element;
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchClick(const std::string& element_ref) {
++  chrome::mojom::PrometheusActionResultPtr error;
++  blink::WebElement element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  blink::WebFormControlElement control = AsFormControl(element);
++  if (!control.IsNull() && !control.IsEnabled()) {
++    return ActionFailure("Target element is disabled");
++  }
++
++  blink::WebWidget* widget = GetWidget(render_frame_);
++  if (!widget) {
++    return ActionFailure(kNoWidgetError);
++  }
++  std::optional<gfx::PointF> point =
++      FindUnobscuredInteractionPoint(element, widget);
++  if (!point.has_value()) {
++    return ActionFailure("Target element has no unobscured interaction point");
++  }
++
++  blink::WebMouseEvent mouse_move(blink::WebInputEvent::Type::kMouseMove,
++                                  blink::WebInputEvent::kNoModifiers,
++                                  ui::EventTimeForNow());
++  mouse_move.button = blink::WebMouseEvent::Button::kNoButton;
++  mouse_move.SetPositionInWidget(*point);
++  base::WeakPtr<PrometheusActionDispatcher> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  widget->HandleInputEvent(
++      blink::WebCoalescedInputEvent(mouse_move, ui::LatencyInfo()));
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++
++  // Mouse move handlers can replace or disable the target. Re-resolve it and
++  // re-fetch the widget before dispatching the mutating part of the click.
++  element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  control = AsFormControl(element);
++  if (!control.IsNull() && !control.IsEnabled()) {
++    return ActionFailure("Target element is disabled");
++  }
++  widget = GetWidget(render_frame_);
++  if (!widget) {
++    return ActionFailure(kNoWidgetError);
++  }
++  point = FindUnobscuredInteractionPoint(element, widget);
++  if (!point.has_value()) {
++    return ActionFailure("Target element has no unobscured interaction point");
++  }
++
++  blink::WebMouseEvent mouse_down(blink::WebInputEvent::Type::kMouseDown,
++                                  blink::WebInputEvent::kNoModifiers,
++                                  ui::EventTimeForNow());
++  mouse_down.button = blink::WebMouseEvent::Button::kLeft;
++  mouse_down.click_count = 1;
++  mouse_down.SetPositionInWidget(*point);
++  const blink::WebInputEventResult down_result = widget->HandleInputEvent(
++      blink::WebCoalescedInputEvent(mouse_down, ui::LatencyInfo()));
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++  if (down_result == blink::WebInputEventResult::kHandledSuppressed) {
++    return ActionFailure(kSuppressedInputError);
++  }
++
++  widget = GetWidget(render_frame_);
++  if (!widget) {
++    return ActionFailure(kNoWidgetError);
++  }
++  blink::WebMouseEvent mouse_up = mouse_down;
++  mouse_up.SetType(blink::WebInputEvent::Type::kMouseUp);
++  mouse_up.SetTimeStamp(ui::EventTimeForNow());
++  const blink::WebInputEventResult up_result = widget->HandleInputEvent(
++      blink::WebCoalescedInputEvent(mouse_up, ui::LatencyInfo()));
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++  if (up_result == blink::WebInputEventResult::kHandledSuppressed) {
++    return ActionFailure(kSuppressedInputError);
++  }
++  return ActionSuccess(false);
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchHover(const std::string& element_ref) {
++  chrome::mojom::PrometheusActionResultPtr error;
++  blink::WebElement element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  blink::WebWidget* widget = GetWidget(render_frame_);
++  if (!widget) {
++    return ActionFailure(kNoWidgetError);
++  }
++  const std::optional<gfx::PointF> point =
++      FindUnobscuredInteractionPoint(element, widget);
++  if (!point.has_value()) {
++    return ActionFailure("Target element has no unobscured interaction point");
++  }
++
++  blink::WebMouseEvent mouse_move(blink::WebInputEvent::Type::kMouseMove,
++                                  blink::WebInputEvent::kNoModifiers,
++                                  ui::EventTimeForNow());
++  mouse_move.button = blink::WebMouseEvent::Button::kNoButton;
++  mouse_move.SetPositionInWidget(*point);
++  base::WeakPtr<PrometheusActionDispatcher> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  const blink::WebInputEventResult result = widget->HandleInputEvent(
++      blink::WebCoalescedInputEvent(mouse_move, ui::LatencyInfo()));
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++  if (result == blink::WebInputEventResult::kHandledSuppressed) {
++    return ActionFailure(kSuppressedInputError);
++  }
++  return ActionSuccess(false);
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchTypeText(const std::string& element_ref,
++                                             const std::string& text) {
++  chrome::mojom::PrometheusActionResultPtr error;
++  blink::WebElement element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  blink::WebFormControlElement control = AsFormControl(element);
++  if (control.IsNull()) {
++    return ActionFailure("Target element is not a form control");
++  }
++  if (!control.IsEnabled()) {
++    return ActionFailure("Target element is disabled");
++  }
++  if (control.IsReadOnly()) {
++    return ActionFailure("Target element is read-only");
++  }
++
++  const std::string before = control.Value().Utf8();
++  base::WeakPtr<PrometheusActionDispatcher> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  control.SetValue(blink::WebString::FromUtf8(text), /*send_events=*/true);
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++
++  blink::WebNode after_node = ResolveRef(element_ref);
++  blink::WebFormControlElement after_control =
++      after_node.DynamicTo<blink::WebFormControlElement>();
++  if (after_control.IsNull()) {
++    return ActionFailure("Target element became stale during action dispatch");
++  }
++  return ActionSuccess(before != after_control.Value().Utf8());
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchClear(const std::string& element_ref) {
++  return DispatchTypeText(element_ref, std::string());
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchSelectOption(
++    const std::string& element_ref,
++    const std::string& option_value) {
++  chrome::mojom::PrometheusActionResultPtr error;
++  blink::WebElement element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  blink::WebSelectElement select =
++      element.DynamicTo<blink::WebSelectElement>();
++  if (select.IsNull()) {
++    return ActionFailure("Target element is not a select control");
++  }
++  if (!select.IsEnabled()) {
++    return ActionFailure("Target element is disabled");
++  }
++
++  const blink::WebString requested_value =
++      blink::WebString::FromUtf8(option_value);
++  blink::WebOptionElement matching_option;
++  for (const blink::WebElement& item : select.GetListItems()) {
++    blink::WebOptionElement option =
++        item.DynamicTo<blink::WebOptionElement>();
++    if (!option.IsNull() && option.Value() == requested_value) {
++      matching_option = option;
++      break;
++    }
++  }
++  if (matching_option.IsNull()) {
++    return ActionFailure("No option with the requested value");
++  }
++  if (!matching_option.IsEnabled()) {
++    return ActionFailure("Requested option is disabled");
++  }
++
++  const std::string before = select.Value().Utf8();
++  base::WeakPtr<PrometheusActionDispatcher> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  select.SetAutofillOption(&matching_option,
++                           blink::WebAutofillState::kNotFilled);
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++
++  blink::WebNode after_node = ResolveRef(element_ref);
++  blink::WebSelectElement after_select =
++      after_node.DynamicTo<blink::WebSelectElement>();
++  if (after_select.IsNull()) {
++    return ActionFailure("Target element became stale during action dispatch");
++  }
++  return ActionSuccess(before != after_select.Value().Utf8());
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchScroll(const std::string& element_ref,
++                                           int32_t scroll_delta_x,
++                                           int32_t scroll_delta_y) {
++  chrome::mojom::PrometheusActionResultPtr error;
++  blink::WebElement element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++
++  const gfx::Vector2dF before = element.GetScrollOffset();
++  if (scroll_delta_x == 0 && scroll_delta_y == 0) {
++    return ActionSuccess(false);
++  }
++  const gfx::Vector2dF requested =
++      before + gfx::Vector2dF(scroll_delta_x, scroll_delta_y);
++  base::WeakPtr<PrometheusActionDispatcher> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  const bool accepted = element.SetScrollOffset(requested);
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++
++  blink::WebNode after_node = ResolveRef(element_ref);
++  blink::WebElement after_element = after_node.DynamicTo<blink::WebElement>();
++  if (after_element.IsNull()) {
++    return ActionFailure("Target element became stale during action dispatch");
++  }
++  const gfx::Vector2dF after = after_element.GetScrollOffset();
++  const bool changed = before != after;
++  if (!accepted && !changed) {
++    return ActionFailure("Target element could not be scrolled");
++  }
++  return ActionSuccess(changed);
++}
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::DispatchPressKey(const std::string& element_ref,
++                                             const std::string& key) {
++  const std::optional<KeySpec> spec = FindKeySpec(key);
++  if (!spec.has_value()) {
++    return ActionFailure("Unsupported key");
++  }
++
++  chrome::mojom::PrometheusActionResultPtr error;
++  blink::WebElement element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  blink::WebFormControlElement control = AsFormControl(element);
++  if (!control.IsNull() && !control.IsEnabled()) {
++    return ActionFailure("Target element is disabled");
++  }
++
++  base::WeakPtr<PrometheusActionDispatcher> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  element.Focus();
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++
++  // Focus handlers can replace or disable the node, so re-resolve before the
++  // first key event and verify the target actually owns focus.
++  element = ResolveVisibleElement(element_ref, &error);
++  if (element.IsNull()) {
++    return error;
++  }
++  control = AsFormControl(element);
++  if (!control.IsNull() && !control.IsEnabled()) {
++    return ActionFailure("Target element is disabled");
++  }
++  if (!element.Focused()) {
++    return ActionFailure("Target element did not accept focus");
++  }
++
++  blink::WebWidget* widget = GetWidget(render_frame_);
++  if (!widget) {
++    return ActionFailure(kNoWidgetError);
++  }
++  blink::WebKeyboardEvent key_down =
++      MakeKeyboardEvent(blink::WebInputEvent::Type::kRawKeyDown, *spec);
++  const blink::WebInputEventResult down_result = widget->HandleInputEvent(
++      blink::WebCoalescedInputEvent(key_down, ui::LatencyInfo()));
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++  if (down_result == blink::WebInputEventResult::kHandledSuppressed) {
++    return ActionFailure(kSuppressedInputError);
++  }
++
++  widget = GetWidget(render_frame_);
++  if (!widget) {
++    return ActionFailure(kNoWidgetError);
++  }
++  blink::WebKeyboardEvent key_up =
++      MakeKeyboardEvent(blink::WebInputEvent::Type::kKeyUp, *spec);
++  const blink::WebInputEventResult up_result = widget->HandleInputEvent(
++      blink::WebCoalescedInputEvent(key_up, ui::LatencyInfo()));
++  if (!weak_this) {
++    return ActionFailure(kFrameDestroyedError);
++  }
++  if (up_result == blink::WebInputEventResult::kHandledSuppressed) {
++    return ActionFailure(kSuppressedInputError);
++  }
++  return ActionSuccess(false);
+ }
+ 
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

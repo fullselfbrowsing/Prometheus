@@ -1,0 +1,263 @@
+From 755d8641f02dc1f63c76704ae4003e506afcce77 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 08:17:03 -0500
+Subject: [PATCH 19/38] test(18-04): add failing permissioned JavaScript
+ coverage
+
+- cover request policy and discarded oversized renderer results
+- exercise isolated-world DOM values, thrown scripts, and internal-page denial
+- keep audit assertions content-free across success and failure
+---
+ chrome/browser/prometheus/BUILD.gn            |   1 +
+ .../prometheus_page_adapter_browsertest.cc    | 108 ++++++++++++++++++
+ .../prometheus_page_js_executor_unittest.cc   |  79 +++++++++++++
+ .../prometheus/page_adapter/execute_js.html   |  15 +++
+ 4 files changed, 203 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+ create mode 100644 chrome/test/data/prometheus/page_adapter/execute_js.html
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 8d8ef179f0..c412589997 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -186,6 +186,7 @@ test("prometheus_unittests") {
+     "prometheus_color_mixer_unittest.cc",
+     "prometheus_css_emission_unittest.cc",
+     "prometheus_page_adapter_unittest.cc",
++    "prometheus_page_js_executor_unittest.cc",
+     "prometheus_page_snapshot_unittest.cc",
+     "prometheus_tab_state_unittest.cc",
+     "prometheus_webui_unittest.cc",
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index f43e11d381..0f5da8e6b7 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -118,6 +118,18 @@ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+               audit.changed_state[0].find(forbidden_content));
+   }
+ 
++  void ExpectLastAuditOmits(AgentRouteName route_name,
++                            std::string_view forbidden_content) {
++    const std::vector<AgentRouteAuditRecord> records =
++        service().audit_log_for_testing().GetRecentRecordsForTesting();
++    ASSERT_FALSE(records.empty());
++    const AgentRouteAuditRecord& audit = records.back();
++    EXPECT_EQ(route_name, audit.route_name);
++    for (const std::string& changed_state : audit.changed_state) {
++      EXPECT_EQ(std::string::npos, changed_state.find(forbidden_content));
++    }
++  }
++
+  protected:
+   AgentSessionRegistry registry_{4, base::Minutes(5)};
+   PrometheusAgentService service_{&registry_};
+@@ -406,4 +418,100 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+                        "mutated:1");
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsReturnsSerializedValue) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id = CreateSession("Execute JavaScript value test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript =
++      "({status: document.body.dataset.status, count: "
++      "document.querySelectorAll('[data-counted]').length})";
++  request.page_request->javascript_permission_granted = true;
++  AgentRouteResult result = Execute(request);
++
++  ASSERT_TRUE(result.ok) << result.message;
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_NE(std::string::npos, result.page_result->javascript_value_json.find(
++                                   "\"status\":\"ok\""));
++  EXPECT_NE(std::string::npos,
++            result.page_result->javascript_value_json.find("\"count\":3"));
++  ASSERT_EQ(1u, result.changed_state.size());
++  EXPECT_EQ("js_executed", result.changed_state[0]);
++  ExpectLastAuditState(AgentRouteName::kExecuteJs, "js_executed",
++                       "data-counted");
++  ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "status");
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsSurfacesScriptFailure) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript failure test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript = "(() => { throw new Error('boom'); })()";
++  request.page_request->javascript_permission_granted = true;
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->javascript_error.empty());
++  ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "boom");
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsRequiresPermissionGrant) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript permission test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript = "document.title";
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, result.error_code);
++  ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "document.title");
++}
++
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsBlocksInternalPage) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript internal page test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++  ASSERT_TRUE(content::NavigateToURL(target_tab->GetContents(),
++                                     GURL("chrome://version")));
++
++  AgentRouteRequest request = Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript = "document.title";
++  request.page_request->javascript_permission_granted = true;
++  AgentRouteResult result = Execute(request);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, result.error_code);
++  ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "document.title");
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+new file mode 100644
+index 0000000000..20b329325c
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_js_executor.h"
++
++#include <string>
++
++#include "chrome/browser/prometheus/prometheus_page_adapter.h"
++#include "chrome/common/prometheus_render_frame.mojom.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace prometheus {
++
++class PrometheusPageJsExecutorTestPeer {
++ public:
++  static AgentRouteResult Validate(const AgentRouteRequest& request,
++                                   bool is_normal_page) {
++    return PrometheusPageAdapter::ValidateExecuteJsRequest(request,
++                                                           is_normal_page);
++  }
++};
++
++namespace {
++
++AgentRouteRequest ExecuteJsRequest(std::string script, bool permission) {
++  AgentRouteRequest request;
++  request.route_name = AgentRouteName::kExecuteJs;
++  request.page_request.emplace();
++  request.page_request->javascript = std::move(script);
++  request.page_request->javascript_permission_granted = permission;
++  return request;
++}
++
++TEST(PrometheusPageJsExecutorTest, RejectsMissingPermission) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::Validate(
++      ExecuteJsRequest("document.title", /*permission=*/false),
++      /*is_normal_page=*/true);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, result.error_code);
++}
++
++TEST(PrometheusPageJsExecutorTest, RejectsInternalUrl) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::Validate(
++      ExecuteJsRequest("document.title", /*permission=*/true),
++      /*is_normal_page=*/false);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kPermissionBlocked, result.error_code);
++}
++
++TEST(PrometheusPageJsExecutorTest, RejectsOversizedScript) {
++  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::Validate(
++      ExecuteJsRequest(std::string(20001, 'x'), /*permission=*/true),
++      /*is_normal_page=*/true);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kInvalidPageInput, result.error_code);
++}
++
++TEST(PrometheusPageJsExecutorTest, RejectsDiscardedOversizedRendererResult) {
++  auto renderer_result = chrome::mojom::PrometheusScriptResult::New(
++      /*ok=*/true, /*value_json=*/std::string(),
++      /*error_message=*/
++      "Script result exceeded 65536 bytes and was discarded");
++
++  AgentRouteResult result =
++      MapPrometheusScriptResult(std::move(renderer_result));
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kVerificationFailed, result.error_code);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_EQ("Script result exceeded 65536 bytes and was discarded",
++            result.page_result->javascript_error);
++}
++
++}  // namespace
++}  // namespace prometheus
+diff --git a/chrome/test/data/prometheus/page_adapter/execute_js.html b/chrome/test/data/prometheus/page_adapter/execute_js.html
+new file mode 100644
+index 0000000000..bb088056f4
+--- /dev/null
++++ b/chrome/test/data/prometheus/page_adapter/execute_js.html
+@@ -0,0 +1,15 @@
++<!DOCTYPE html>
++<html>
++  <head>
++    <meta name="viewport" content="width=device-width,minimum-scale=1">
++    <title>Prometheus Execute JavaScript Fixture</title>
++  </head>
++  <body data-status="ok">
++    <h1>Prometheus isolated-world JavaScript fixture</h1>
++    <ul>
++      <li data-counted>one</li>
++      <li data-counted>two</li>
++      <li data-counted>three</li>
++    </ul>
++  </body>
++</html>
+-- 
+2.54.0 (Apple Git-157)
+

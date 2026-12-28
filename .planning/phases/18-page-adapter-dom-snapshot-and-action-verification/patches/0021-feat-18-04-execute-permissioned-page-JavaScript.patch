@@ -1,0 +1,610 @@
+From 28ee2469bcb4c834600c4f4e8bbc676e70a617bd Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 08:32:47 -0500
+Subject: [PATCH 21/38] feat(18-04): execute permissioned page JavaScript
+
+- gate bounded scripts by explicit permission and normal-page policy
+- own concurrent ref-counted Mojo executors with exactly-once completion
+- detect navigation races and keep values or errors out of audit metadata
+---
+ chrome/browser/prometheus/BUILD.gn            |   5 +
+ .../prometheus/prometheus_page_adapter.cc     |  89 ++++++++++-
+ .../prometheus/prometheus_page_adapter.h      |  15 ++
+ .../prometheus_page_adapter_browsertest.cc    |  28 ++++
+ .../prometheus/prometheus_page_js_executor.cc | 148 ++++++++++++++++++
+ .../prometheus/prometheus_page_js_executor.h  |  71 +++++++++
+ .../prometheus_page_js_executor_unittest.cc   |  45 +++++-
+ 7 files changed, 396 insertions(+), 5 deletions(-)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_js_executor.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_js_executor.h
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index c412589997..f8e6aa27e4 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -131,6 +131,8 @@ source_set("prometheus_page_adapter") {
+     "prometheus_page_adapter.h",
+     "prometheus_page_error.cc",
+     "prometheus_page_error.h",
++    "prometheus_page_js_executor.cc",
++    "prometheus_page_js_executor.h",
+     "prometheus_page_snapshot.cc",
+     "prometheus_page_snapshot.h",
+   ]
+@@ -139,11 +141,13 @@ source_set("prometheus_page_adapter") {
+     ":prometheus_agent_route",
+     ":prometheus_agent_session",
+     "//base",
++    "//chrome/common:mojo_bindings",
+     "//components/content_extraction/content/browser",
+     "//components/optimization_guide/content/browser",
+     "//components/optimization_guide/proto:optimization_guide_proto",
+     "//components/tabs:public",
+     "//content/public/browser",
++    "//mojo/public/cpp/bindings",
+     "//services/network/public/mojom",
+     "//url",
+   ]
+@@ -213,6 +217,7 @@ test("prometheus_unittests") {
+     "//chrome/browser/ui/color:color_headers",
+     "//chrome/browser/ui/color:mixers",
+     "//chrome/common:constants",
++    "//chrome/common:mojo_bindings",
+     "//components/optimization_guide/content/browser",
+     "//components/optimization_guide/proto:optimization_guide_proto",
+     "//components/prefs:test_support",
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.cc b/chrome/browser/prometheus/prometheus_page_adapter.cc
+index f8a8fb1edf..14de63e84e 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter.cc
+@@ -8,9 +8,11 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/memory/ref_counted.h"
+ #include "base/strings/string_util.h"
+ #include "chrome/browser/prometheus/prometheus_agent_session.h"
+ #include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "chrome/browser/prometheus/prometheus_page_js_executor.h"
+ #include "chrome/browser/prometheus/prometheus_page_snapshot.h"
+ #include "components/content_extraction/content/browser/inner_text.h"
+ #include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+@@ -30,6 +32,7 @@ constexpr size_t kDefaultReadPageMaxChars = 24000;
+ constexpr size_t kDefaultSnapshotMaxChars = 200000;
+ constexpr size_t kDefaultDomSnapshotMaxNodes = 500;
+ constexpr size_t kDefaultCompactSnapshotMaxNodes = 120;
++constexpr size_t kMaxJavascriptBytes = 20000;
+ 
+ AgentRouteResult UnsupportedPageRoute(AgentRouteName route_name) {
+   return AgentRouteResult::Failure(
+@@ -130,7 +133,50 @@ void PrometheusPageAdapter::Execute(const AgentRouteRequest& request,
+       return;
+     }
+ 
+-    case AgentRouteName::kExecuteJs:
++    case AgentRouteName::kExecuteJs: {
++      AgentRouteResult input_result =
++          ValidateExecuteJsRequest(request, /*is_normal_page=*/true);
++      if (!input_result.ok) {
++        std::move(callback).Run(std::move(input_result));
++        return;
++      }
++
++      content::WebContents* web_contents = nullptr;
++      AgentRouteResult web_contents_result =
++          ResolveWebContents(tab, &web_contents);
++      if (!web_contents_result.ok) {
++        std::move(callback).Run(std::move(web_contents_result));
++        return;
++      }
++
++      const AgentPageRequest& page_request = request.page_request.value();
++      content::RenderFrameHost* frame = nullptr;
++      AgentRouteResult frame_result =
++          ResolveFrame(web_contents, page_request.frame, &frame);
++      if (!frame_result.ok) {
++        std::move(callback).Run(std::move(frame_result));
++        return;
++      }
++      if (!IsNormalPageUrl(frame->GetLastCommittedURL())) {
++        std::move(callback).Run(PermissionBlocked(
++            "execute_js is blocked on internal or non-web URLs",
++            "Navigate the owned tab to a normal http or https page and retry"));
++        return;
++      }
++
++      const uint64_t executor_id = ++next_js_executor_id_;
++      scoped_refptr<PrometheusPageJsExecutor> executor =
++          base::MakeRefCounted<PrometheusPageJsExecutor>();
++      in_flight_js_executors_.emplace(executor_id, executor);
++      executor->Execute(
++          frame, page_request.javascript.value(),
++          page_request.verify_mutation,
++          base::BindOnce(&PrometheusPageAdapter::OnJsExecutionComplete,
++                         weak_factory_.GetWeakPtr(), executor_id,
++                         std::move(callback)));
++      return;
++    }
++
+     case AgentRouteName::kClick:
+     case AgentRouteName::kTypeText:
+     case AgentRouteName::kPressKey:
+@@ -281,6 +327,35 @@ std::string PrometheusPageAdapter::BoundString(std::string input,
+   return input;
+ }
+ 
++// static
++AgentRouteResult PrometheusPageAdapter::ValidateExecuteJsRequest(
++    const AgentRouteRequest& request,
++    bool is_normal_page) {
++  if (!request.page_request.has_value() ||
++      !request.page_request->javascript.has_value() ||
++      request.page_request->javascript->empty()) {
++    return InvalidPageInput(
++        "execute_js requires a non-empty javascript string",
++        "Provide a bounded script and retry execute_js");
++  }
++  if (!request.page_request->javascript_permission_granted) {
++    return PermissionBlocked(
++        "execute_js requires explicit javascript_permission_granted",
++        "Set javascript_permission_granted=true and retry");
++  }
++  if (request.page_request->javascript->size() > kMaxJavascriptBytes) {
++    return InvalidPageInput(
++        "javascript exceeds 20000 byte limit",
++        "Split the script into smaller execute_js calls");
++  }
++  if (!is_normal_page) {
++    return PermissionBlocked(
++        "execute_js is blocked on internal or non-web URLs",
++        "Navigate the owned tab to a normal http or https page and retry");
++  }
++  return AgentRouteResult::Success({});
++}
++
+ void PrometheusPageAdapter::OnInnerTextReady(
+     size_t max_chars,
+     CompletionCallback callback,
+@@ -354,4 +429,16 @@ void PrometheusPageAdapter::OnSnapshotReady(
+   std::move(callback).Run(std::move(result));
+ }
+ 
++void PrometheusPageAdapter::OnJsExecutionComplete(
++    uint64_t executor_id,
++    CompletionCallback callback,
++    AgentRouteResult result) {
++  auto executor = in_flight_js_executors_.find(executor_id);
++  if (executor == in_flight_js_executors_.end()) {
++    return;
++  }
++  in_flight_js_executors_.erase(executor);
++  std::move(callback).Run(std::move(result));
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.h b/chrome/browser/prometheus/prometheus_page_adapter.h
+index 98d41e1612..1d7b33e0b6 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.h
++++ b/chrome/browser/prometheus/prometheus_page_adapter.h
+@@ -6,10 +6,13 @@
+ #define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ADAPTER_H_
+ 
+ #include <cstddef>
++#include <cstdint>
++#include <map>
+ #include <memory>
+ #include <string>
+ 
+ #include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "chrome/browser/prometheus/prometheus_agent_route.h"
+ #include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+@@ -34,6 +37,8 @@ namespace prometheus {
+ 
+ struct AgentSession;
+ class PrometheusPageAdapterTestPeer;
++class PrometheusPageAdapterJsTestPeer;
++class PrometheusPageJsExecutor;
+ 
+ class PrometheusPageAdapter {
+  public:
+@@ -52,6 +57,7 @@ class PrometheusPageAdapter {
+ 
+  private:
+   friend class PrometheusPageAdapterTestPeer;
++  friend class PrometheusPageAdapterJsTestPeer;
+ 
+   AgentRouteResult ResolveWebContents(tabs::TabInterface* tab,
+                                       content::WebContents** web_contents);
+@@ -63,6 +69,9 @@ class PrometheusPageAdapter {
+                                  size_t max_chars,
+                                  bool* truncated,
+                                  size_t* omitted_count);
++  static AgentRouteResult ValidateExecuteJsRequest(
++      const AgentRouteRequest& request,
++      bool is_normal_page);
+   void OnInnerTextReady(
+       size_t max_chars,
+       CompletionCallback callback,
+@@ -72,7 +81,13 @@ class PrometheusPageAdapter {
+       AgentPageRequest page_request,
+       CompletionCallback callback,
+       optimization_guide::AIPageContentResultOrError snapshot_result);
++  void OnJsExecutionComplete(uint64_t executor_id,
++                             CompletionCallback callback,
++                             AgentRouteResult result);
+ 
++  uint64_t next_js_executor_id_ = 0;
++  std::map<uint64_t, scoped_refptr<PrometheusPageJsExecutor>>
++      in_flight_js_executors_;
+   base::WeakPtrFactory<PrometheusPageAdapter> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index 0f5da8e6b7..d67f1ecde3 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -514,4 +514,32 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+   ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "document.title");
+ }
+ 
++IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
++                       ExecuteJsFailsStaleAfterSameFrameNavigation) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const std::string session_id =
++      CreateSession("Execute JavaScript navigation race test");
++  ASSERT_FALSE(session_id.empty());
++  tabs::TabInterface* target_tab = OpenFixture("execute_js.html", session_id);
++  ASSERT_TRUE(target_tab);
++
++  AgentRouteRequest request =
++      Request(AgentRouteName::kExecuteJs, session_id);
++  request.target = TargetFor(target_tab);
++  request.page_request.emplace();
++  request.page_request->javascript =
++      "new Promise(resolve => setTimeout(() => resolve('late'), 1000))";
++  request.page_request->javascript_permission_granted = true;
++
++  base::test::TestFuture<AgentRouteResult> future;
++  service().ExecuteRoute(browser(), request, future.GetCallback());
++  ASSERT_TRUE(content::NavigateToURL(target_tab->GetContents(),
++                                     FixtureUrl("read_page.html")));
++  AgentRouteResult result = future.Take();
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kStaleTarget, result.error_code);
++  ExpectLastAuditOmits(AgentRouteName::kExecuteJs, "resolve('late')");
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.cc b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+new file mode 100644
+index 0000000000..497f440c73
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+@@ -0,0 +1,148 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_js_executor.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "base/functional/bind.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
++
++namespace prometheus {
++
++namespace {
++
++constexpr base::TimeDelta kScriptExecutionTimeout = base::Seconds(10);
++constexpr size_t kMaxScriptErrorBytes = 512;
++constexpr char kGenericScriptError[] =
++    "Script produced no convertible result or threw an exception";
++
++std::string BoundScriptError(std::string error_message) {
++  if (error_message.empty()) {
++    return kGenericScriptError;
++  }
++  return std::string(
++      base::TruncateUTF8ToByteSize(error_message, kMaxScriptErrorBytes));
++}
++
++}  // namespace
++
++AgentRouteResult MapPrometheusScriptResult(
++    chrome::mojom::PrometheusScriptResultPtr script_result) {
++  if (script_result && script_result->ok &&
++      !script_result->value_json.empty() &&
++      script_result->error_message.empty()) {
++    AgentRouteResult result = AgentRouteResult::Success({"js_executed"});
++    result.page_result.emplace().javascript_value_json =
++        std::move(script_result->value_json);
++    return result;
++  }
++
++  std::string error_message =
++      script_result ? std::move(script_result->error_message) : std::string();
++  AgentRouteResult result = VerificationFailed(
++      "Script did not produce a result",
++      "Check the script for exceptions or unsupported return types");
++  result.page_result.emplace().javascript_error =
++      BoundScriptError(std::move(error_message));
++  return result;
++}
++
++PrometheusPageJsExecutor::PrometheusPageJsExecutor() = default;
++
++PrometheusPageJsExecutor::~PrometheusPageJsExecutor() = default;
++
++void PrometheusPageJsExecutor::Execute(
++    content::RenderFrameHost* frame,
++    const std::string& script,
++    bool expects_mutation,
++    base::OnceCallback<void(AgentRouteResult)> callback) {
++  CHECK(!callback_);
++  callback_ = std::move(callback);
++  if (!frame || !frame->IsActive() || !frame->IsRenderFrameLive()) {
++    Complete(StaleDocumentFailure());
++    return;
++  }
++
++  target_document_ = frame->GetWeakDocumentPtr();
++  Observe(content::WebContents::FromRenderFrameHost(frame));
++  frame->GetRemoteAssociatedInterfaces()->GetInterface(&remote_);
++  remote_.set_disconnect_handler(base::BindOnce(
++      &PrometheusPageJsExecutor::OnDisconnected, base::RetainedRef(this)));
++  timeout_timer_.Start(FROM_HERE, kScriptExecutionTimeout,
++                       base::BindOnce(&PrometheusPageJsExecutor::OnTimeout,
++                                      base::RetainedRef(this)));
++  remote_->ExecuteScript(
++      base::UTF8ToUTF16(script), expects_mutation,
++      base::BindOnce(&PrometheusPageJsExecutor::OnScriptResult,
++                     base::RetainedRef(this)));
++}
++
++void PrometheusPageJsExecutor::DidStartNavigation(
++    content::NavigationHandle* navigation_handle) {
++  if (!callback_ || navigation_handle->IsSameDocument()) {
++    return;
++  }
++  content::RenderFrameHost* target_frame =
++      target_document_.AsRenderFrameHostIfValid();
++  if (!target_frame || navigation_handle->GetFrameTreeNodeId() ==
++                           target_frame->GetFrameTreeNodeId()) {
++    Complete(StaleDocumentFailure());
++  }
++}
++
++void PrometheusPageJsExecutor::OnScriptResult(
++    chrome::mojom::PrometheusScriptResultPtr script_result) {
++  if (!target_document_.AsRenderFrameHostIfValid()) {
++    Complete(StaleDocumentFailure());
++    return;
++  }
++  Complete(MapPrometheusScriptResult(std::move(script_result)));
++}
++
++void PrometheusPageJsExecutor::OnTimeout() {
++  if (!target_document_.AsRenderFrameHostIfValid()) {
++    Complete(StaleDocumentFailure());
++    return;
++  }
++  Complete(VerificationFailed(
++      "Script execution timed out",
++      "Reduce script complexity or split into smaller execute_js calls"));
++}
++
++void PrometheusPageJsExecutor::OnDisconnected() {
++  Complete(StaleDocumentFailure());
++}
++
++void PrometheusPageJsExecutor::Complete(AgentRouteResult result) {
++  if (!callback_) {
++    return;
++  }
++
++  auto callback = std::move(callback_);
++  if (remote_.is_bound()) {
++    remote_.set_disconnect_handler(base::OnceClosure());
++  }
++  timeout_timer_.Stop();
++  remote_.reset();
++  Observe(nullptr);
++  std::move(callback).Run(std::move(result));
++}
++
++AgentRouteResult PrometheusPageJsExecutor::StaleDocumentFailure() const {
++  return AgentRouteResult::Failure(
++      AgentErrorCode::kStaleTarget,
++      "Target frame was destroyed during script execution",
++      "Re-resolve the frame and retry execute_js");
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.h b/chrome/browser/prometheus/prometheus_page_js_executor.h
+new file mode 100644
+index 0000000000..5b3f29285a
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_JS_EXECUTOR_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_JS_EXECUTOR_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/memory/ref_counted.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/prometheus/prometheus_agent_route.h"
++#include "chrome/common/prometheus_render_frame.mojom.h"
++#include "content/public/browser/weak_document_ptr.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++
++namespace content {
++class NavigationHandle;
++class RenderFrameHost;
++}  // namespace content
++
++namespace prometheus {
++
++class PrometheusPageJsExecutorTestPeer;
++
++// Maps the renderer-owned script result into the route contract. Exposed so
++// the result boundary can be unit-tested without a live renderer.
++AgentRouteResult MapPrometheusScriptResult(
++    chrome::mojom::PrometheusScriptResultPtr script_result);
++
++// Executes one script against one live document. Each instance is single-use;
++// the page adapter owns a distinct instance for every concurrent invocation.
++class PrometheusPageJsExecutor
++    : public base::RefCounted<PrometheusPageJsExecutor>,
++      public content::WebContentsObserver {
++ public:
++  PrometheusPageJsExecutor();
++  PrometheusPageJsExecutor(const PrometheusPageJsExecutor&) = delete;
++  PrometheusPageJsExecutor& operator=(const PrometheusPageJsExecutor&) = delete;
++
++  void Execute(content::RenderFrameHost* frame,
++               const std::string& script,
++               bool expects_mutation,
++               base::OnceCallback<void(AgentRouteResult)> callback);
++
++ private:
++  friend class base::RefCounted<PrometheusPageJsExecutor>;
++  friend class PrometheusPageJsExecutorTestPeer;
++
++  ~PrometheusPageJsExecutor() override;
++
++  // content::WebContentsObserver:
++  void DidStartNavigation(
++      content::NavigationHandle* navigation_handle) override;
++  void OnScriptResult(chrome::mojom::PrometheusScriptResultPtr script_result);
++  void OnTimeout();
++  void OnDisconnected();
++  void Complete(AgentRouteResult result);
++  AgentRouteResult StaleDocumentFailure() const;
++
++  content::WeakDocumentPtr target_document_;
++  mojo::AssociatedRemote<chrome::mojom::PrometheusRenderFrame> remote_;
++  base::OneShotTimer timeout_timer_;
++  base::OnceCallback<void(AgentRouteResult)> callback_;
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_JS_EXECUTOR_H_
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+index 20b329325c..eb32059c0b 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+@@ -6,13 +6,14 @@
+ 
+ #include <string>
+ 
++#include "base/test/bind.h"
+ #include "chrome/browser/prometheus/prometheus_page_adapter.h"
+ #include "chrome/common/prometheus_render_frame.mojom.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+ namespace prometheus {
+ 
+-class PrometheusPageJsExecutorTestPeer {
++class PrometheusPageAdapterJsTestPeer {
+  public:
+   static AgentRouteResult Validate(const AgentRouteRequest& request,
+                                    bool is_normal_page) {
+@@ -21,6 +22,23 @@ class PrometheusPageJsExecutorTestPeer {
+   }
+ };
+ 
++class PrometheusPageJsExecutorTestPeer {
++ public:
++  static scoped_refptr<PrometheusPageJsExecutor> Create() {
++    return base::MakeRefCounted<PrometheusPageJsExecutor>();
++  }
++
++  static void SetCallback(PrometheusPageJsExecutor& executor,
++                          base::OnceCallback<void(AgentRouteResult)> callback) {
++    executor.callback_ = std::move(callback);
++  }
++
++  static void Complete(PrometheusPageJsExecutor& executor,
++                       AgentRouteResult result) {
++    executor.Complete(std::move(result));
++  }
++};
++
+ namespace {
+ 
+ AgentRouteRequest ExecuteJsRequest(std::string script, bool permission) {
+@@ -33,7 +51,7 @@ AgentRouteRequest ExecuteJsRequest(std::string script, bool permission) {
+ }
+ 
+ TEST(PrometheusPageJsExecutorTest, RejectsMissingPermission) {
+-  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::Validate(
++  AgentRouteResult result = PrometheusPageAdapterJsTestPeer::Validate(
+       ExecuteJsRequest("document.title", /*permission=*/false),
+       /*is_normal_page=*/true);
+ 
+@@ -42,7 +60,7 @@ TEST(PrometheusPageJsExecutorTest, RejectsMissingPermission) {
+ }
+ 
+ TEST(PrometheusPageJsExecutorTest, RejectsInternalUrl) {
+-  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::Validate(
++  AgentRouteResult result = PrometheusPageAdapterJsTestPeer::Validate(
+       ExecuteJsRequest("document.title", /*permission=*/true),
+       /*is_normal_page=*/false);
+ 
+@@ -51,7 +69,7 @@ TEST(PrometheusPageJsExecutorTest, RejectsInternalUrl) {
+ }
+ 
+ TEST(PrometheusPageJsExecutorTest, RejectsOversizedScript) {
+-  AgentRouteResult result = PrometheusPageJsExecutorTestPeer::Validate(
++  AgentRouteResult result = PrometheusPageAdapterJsTestPeer::Validate(
+       ExecuteJsRequest(std::string(20001, 'x'), /*permission=*/true),
+       /*is_normal_page=*/true);
+ 
+@@ -75,5 +93,24 @@ TEST(PrometheusPageJsExecutorTest, RejectsDiscardedOversizedRendererResult) {
+             result.page_result->javascript_error);
+ }
+ 
++TEST(PrometheusPageJsExecutorTest, CompletesExactlyOnce) {
++  scoped_refptr<PrometheusPageJsExecutor> executor =
++      PrometheusPageJsExecutorTestPeer::Create();
++  int completion_count = 0;
++  PrometheusPageJsExecutorTestPeer::SetCallback(
++      *executor,
++      base::BindLambdaForTesting(
++          [&completion_count](AgentRouteResult) { ++completion_count; }));
++
++  PrometheusPageJsExecutorTestPeer::Complete(
++      *executor, AgentRouteResult::Success({"js_executed"}));
++  PrometheusPageJsExecutorTestPeer::Complete(
++      *executor,
++      AgentRouteResult::Failure(AgentErrorCode::kStaleTarget, "late disconnect",
++                                "retry with a fresh frame"));
++
++  EXPECT_EQ(1, completion_count);
++}
++
+ }  // namespace
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

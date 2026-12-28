@@ -1,0 +1,287 @@
+From a8432d7271342dfbbe6fd9728d3d01d1884af617 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:18:32 -0500
+Subject: [PATCH 11/38] refactor(18-03): apply Chromium formatting to page
+ routes
+
+- normalize adapter and service callback layout
+- keep read page behavior unchanged
+- preserve passing focused unit and browser gates
+---
+ .../prometheus/prometheus_agent_service.cc    | 44 +++++++++----------
+ .../prometheus/prometheus_agent_service.h     |  5 +--
+ .../prometheus_agent_service_browsertest.cc   |  9 ++--
+ .../prometheus/prometheus_page_adapter.cc     | 18 +++-----
+ .../prometheus_page_adapter_browsertest.cc    | 12 +++--
+ .../prometheus_page_adapter_unittest.cc       |  8 ++--
+ .../prometheus/prometheus_page_error.cc       |  3 +-
+ .../prometheus/prometheus_page_error.h        |  3 +-
+ 8 files changed, 45 insertions(+), 57 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_agent_service.cc b/chrome/browser/prometheus/prometheus_agent_service.cc
+index 008280c403..34ec2c9184 100644
+--- a/chrome/browser/prometheus/prometheus_agent_service.cc
++++ b/chrome/browser/prometheus/prometheus_agent_service.cc
+@@ -211,9 +211,9 @@ AgentRouteResult PrometheusAgentService::ExecuteRouteSynchronously(
+         return FinishRoute(request, timestamp, started_at,
+                            InvalidTarget("Missing browser target"));
+       }
+-      return FinishRoute(request, timestamp, started_at,
+-                         AgentRouteResult::Success(
+-                             ListWindowMetadata(browser->GetProfile())));
++      return FinishRoute(
++          request, timestamp, started_at,
++          AgentRouteResult::Success(ListWindowMetadata(browser->GetProfile())));
+     case AgentRouteName::kOpenTab: {
+       AgentRouteResult resolved_result = ResolveTarget(
+           browser, request.target, /*require_tab=*/false, &resolved);
+@@ -415,12 +415,12 @@ AgentRouteResult PrometheusAgentService::ExecuteRouteSynchronously(
+       return FinishRoute(request, timestamp, started_at,
+                          OpenPrometheusSidePanel(browser, request.target));
+     case AgentRouteName::kOpenPrometheusControlPanel:
+-      return FinishRoute(request, timestamp, started_at,
+-                         OpenPrometheusInternalUrl(
+-                             browser, request.target,
+-                             GURL(chrome::kChromeUIPrometheusControlPanelURL),
+-                             "prometheus_control_panel_opened",
+-                             *session_result.session));
++      return FinishRoute(
++          request, timestamp, started_at,
++          OpenPrometheusInternalUrl(
++              browser, request.target,
++              GURL(chrome::kChromeUIPrometheusControlPanelURL),
++              "prometheus_control_panel_opened", *session_result.session));
+     case AgentRouteName::kReadPage:
+     case AgentRouteName::kGetDomSnapshot:
+     case AgentRouteName::kGetPageSnapshot:
+@@ -439,10 +439,9 @@ AgentRouteResult PrometheusAgentService::ExecuteRouteSynchronously(
+   }
+ }
+ 
+-void PrometheusAgentService::ExecutePageRoute(
+-    BrowserWindowInterface* browser,
+-    const AgentRouteRequest& request,
+-    RouteCallback callback) {
++void PrometheusAgentService::ExecutePageRoute(BrowserWindowInterface* browser,
++                                              const AgentRouteRequest& request,
++                                              RouteCallback callback) {
+   const base::Time timestamp = Now();
+   const base::TimeTicks started_at = base::TimeTicks::Now();
+   AgentSessionResult session_result =
+@@ -463,8 +462,8 @@ void PrometheusAgentService::ExecutePageRoute(
+   }
+ 
+   ResolvedTarget resolved;
+-  AgentRouteResult resolved_result = ResolveTarget(
+-      browser, request.target, /*require_tab=*/true, &resolved);
++  AgentRouteResult resolved_result =
++      ResolveTarget(browser, request.target, /*require_tab=*/true, &resolved);
+   if (!resolved_result.ok) {
+     OnPageRouteComplete(request, timestamp, started_at, std::move(callback),
+                         std::move(resolved_result));
+@@ -486,14 +485,13 @@ void PrometheusAgentService::ExecutePageRoute(
+                      std::move(callback)));
+ }
+ 
+-void PrometheusAgentService::OnPageRouteComplete(
+-    AgentRouteRequest request,
+-    base::Time timestamp,
+-    base::TimeTicks started_at,
+-    RouteCallback callback,
+-    AgentRouteResult result) {
+-  std::move(callback).Run(FinishRoute(request, timestamp, started_at,
+-                                      std::move(result)));
++void PrometheusAgentService::OnPageRouteComplete(AgentRouteRequest request,
++                                                 base::Time timestamp,
++                                                 base::TimeTicks started_at,
++                                                 RouteCallback callback,
++                                                 AgentRouteResult result) {
++  std::move(callback).Run(
++      FinishRoute(request, timestamp, started_at, std::move(result)));
+ }
+ 
+ base::Time PrometheusAgentService::Now() const {
+diff --git a/chrome/browser/prometheus/prometheus_agent_service.h b/chrome/browser/prometheus/prometheus_agent_service.h
+index 809ede1086..2915985aa8 100644
+--- a/chrome/browser/prometheus/prometheus_agent_service.h
++++ b/chrome/browser/prometheus/prometheus_agent_service.h
+@@ -61,9 +61,8 @@ class PrometheusAgentService {
+   };
+ 
+   base::Time Now() const;
+-  AgentRouteResult ExecuteRouteSynchronously(
+-      BrowserWindowInterface* browser,
+-      const AgentRouteRequest& request);
++  AgentRouteResult ExecuteRouteSynchronously(BrowserWindowInterface* browser,
++                                             const AgentRouteRequest& request);
+   void ExecutePageRoute(BrowserWindowInterface* browser,
+                         const AgentRouteRequest& request,
+                         RouteCallback callback);
+diff --git a/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc b/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc
+index a276bfa0c1..a9634af0d7 100644
+--- a/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc
+@@ -192,8 +192,7 @@ IN_PROC_BROWSER_TEST_F(PrometheusAgentServiceBrowserTest,
+   cross_profile_open.url = GURL("about:blank#cross-profile");
+   AgentRouteResult cross_profile_result = Execute(cross_profile_open);
+   EXPECT_FALSE(cross_profile_result.ok);
+-  EXPECT_EQ(AgentErrorCode::kTabOutOfScope,
+-            cross_profile_result.error_code);
++  EXPECT_EQ(AgentErrorCode::kTabOutOfScope, cross_profile_result.error_code);
+ }
+ 
+ IN_PROC_BROWSER_TEST_F(PrometheusAgentServiceBrowserTest,
+@@ -264,12 +263,12 @@ IN_PROC_BROWSER_TEST_F(PrometheusAgentServiceBrowserTest,
+   }
+   EXPECT_EQ(initial_tab_count, tab_strip_model()->count());
+ 
+-  AgentRouteRequest open_allowed = Request(AgentRouteName::kOpenTab, session_id);
++  AgentRouteRequest open_allowed =
++      Request(AgentRouteName::kOpenTab, session_id);
+   open_allowed.url = GURL("about:blank#safe-navigation-target");
+   AgentRouteResult open_allowed_result = Execute(open_allowed);
+   ASSERT_TRUE(open_allowed_result.ok) << open_allowed_result.message;
+-  tabs::TabInterface* target_tab =
+-      open_allowed_result.target.tab_handle.Get();
++  tabs::TabInterface* target_tab = open_allowed_result.target.tab_handle.Get();
+   ASSERT_TRUE(target_tab);
+   EXPECT_EQ(initial_tab_count + 1, tab_strip_model()->count());
+   const GURL before_rejected_navigations =
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.cc b/chrome/browser/prometheus/prometheus_page_adapter.cc
+index 47f160b806..ece1d99ed7 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter.cc
+@@ -152,8 +152,7 @@ AgentRouteResult PrometheusPageAdapter::ResolveFrame(
+   }
+ 
+   const bool has_process_id = frame_target.render_process_id.has_value();
+-  const bool has_routing_id =
+-      frame_target.render_frame_routing_id.has_value();
++  const bool has_routing_id = frame_target.render_frame_routing_id.has_value();
+   if (has_process_id != has_routing_id) {
+     return InvalidPageInput(
+         "Explicit frame targets require both process and routing identifiers",
+@@ -167,11 +166,10 @@ AgentRouteResult PrometheusPageAdapter::ResolveFrame(
+ 
+   const bool explicit_frame = has_process_id && has_routing_id;
+   content::RenderFrameHost* resolved =
+-      explicit_frame
+-          ? content::RenderFrameHost::FromID(
+-                frame_target.render_process_id.value(),
+-                frame_target.render_frame_routing_id.value())
+-          : web_contents->GetPrimaryMainFrame();
++      explicit_frame ? content::RenderFrameHost::FromID(
++                           frame_target.render_process_id.value(),
++                           frame_target.render_frame_routing_id.value())
++                     : web_contents->GetPrimaryMainFrame();
+   if (!resolved) {
+     return StaleFrame("Target frame no longer exists",
+                       "Request a fresh frame target and retry");
+@@ -191,8 +189,7 @@ AgentRouteResult PrometheusPageAdapter::ResolveFrame(
+         "Target frame is not active and live",
+         "Reload the page or request a fresh frame target before retrying");
+   }
+-  if (resolved->IsFencedFrameRoot() ||
+-      resolved->IsNestedWithinFencedFrame()) {
++  if (resolved->IsFencedFrameRoot() || resolved->IsNestedWithinFencedFrame()) {
+     return FrameRestricted(
+         "Fenced frame content is restricted",
+         "Use the primary page frame or another unrestricted frame");
+@@ -203,8 +200,7 @@ AgentRouteResult PrometheusPageAdapter::ResolveFrame(
+         "Use an unrestricted frame that permits page inspection");
+   }
+ 
+-  content::RenderFrameHost* primary_frame =
+-      web_contents->GetPrimaryMainFrame();
++  content::RenderFrameHost* primary_frame = web_contents->GetPrimaryMainFrame();
+   if (!primary_frame || resolved->GetMainFrame() != primary_frame) {
+     return FrameRestricted(
+         "Target frame is outside the primary page",
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index 22b84fb3b9..5dce454964 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -6,8 +6,8 @@
+ #include <string_view>
+ #include <vector>
+ 
+-#include "base/time/time.h"
+ #include "base/test/test_future.h"
++#include "base/time/time.h"
+ #include "chrome/browser/prometheus/prometheus_agent_service.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
+ #include "chrome/browser/ui/browser.h"
+@@ -140,12 +140,10 @@ IN_PROC_BROWSER_TEST_F(PrometheusPageAdapterBrowserTest,
+ 
+   ASSERT_TRUE(read_result.ok) << read_result.message;
+   ASSERT_TRUE(read_result.page_result.has_value());
+-  EXPECT_NE(std::string::npos,
+-            read_result.page_result->visible_text.find(
+-                "Prometheus visible text fixture"));
+-  EXPECT_EQ(std::string::npos,
+-            read_result.page_result->visible_text.find(
+-                "hidden with display:none"));
++  EXPECT_NE(std::string::npos, read_result.page_result->visible_text.find(
++                                   "Prometheus visible text fixture"));
++  EXPECT_EQ(std::string::npos, read_result.page_result->visible_text.find(
++                                   "hidden with display:none"));
+   EXPECT_TRUE(read_result.page_result->truncated);
+   EXPECT_GT(read_result.page_result->omitted_count, 0u);
+   ASSERT_EQ(1u, read_result.changed_state.size());
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc b/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+index 53b968c5f2..b9b84ce802 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_unittest.cc
+@@ -19,8 +19,8 @@ class PrometheusPageAdapterTestPeer {
+                                  size_t max_chars,
+                                  bool* truncated,
+                                  size_t* omitted_count) {
+-    return PrometheusPageAdapter::BoundString(
+-        std::move(input), max_chars, truncated, omitted_count);
++    return PrometheusPageAdapter::BoundString(std::move(input), max_chars,
++                                              truncated, omitted_count);
+   }
+ };
+ 
+@@ -44,8 +44,8 @@ TEST(PrometheusPageAdapterTest, BoundsVisibleText) {
+ }
+ 
+ TEST(PrometheusPageErrorTest, FrameRestrictedMapsToTypedError) {
+-  AgentRouteResult result = FrameRestricted(
+-      "Target frame is restricted", "Choose the primary page frame");
++  AgentRouteResult result = FrameRestricted("Target frame is restricted",
++                                            "Choose the primary page frame");
+ 
+   EXPECT_FALSE(result.ok);
+   EXPECT_EQ(AgentErrorCode::kFrameRestricted, result.error_code);
+diff --git a/chrome/browser/prometheus/prometheus_page_error.cc b/chrome/browser/prometheus/prometheus_page_error.cc
+index 146167ff87..0d80c39d59 100644
+--- a/chrome/browser/prometheus/prometheus_page_error.cc
++++ b/chrome/browser/prometheus/prometheus_page_error.cc
+@@ -28,8 +28,7 @@ AgentRouteResult PermissionBlocked(std::string message, std::string recovery) {
+                                    std::move(message), std::move(recovery));
+ }
+ 
+-AgentRouteResult VerificationFailed(std::string message,
+-                                    std::string recovery) {
++AgentRouteResult VerificationFailed(std::string message, std::string recovery) {
+   return AgentRouteResult::Failure(AgentErrorCode::kVerificationFailed,
+                                    std::move(message), std::move(recovery));
+ }
+diff --git a/chrome/browser/prometheus/prometheus_page_error.h b/chrome/browser/prometheus/prometheus_page_error.h
+index 7a14d35408..8c3dd411d0 100644
+--- a/chrome/browser/prometheus/prometheus_page_error.h
++++ b/chrome/browser/prometheus/prometheus_page_error.h
+@@ -15,8 +15,7 @@ AgentRouteResult InvalidPageInput(std::string message, std::string recovery);
+ AgentRouteResult StaleFrame(std::string message, std::string recovery);
+ AgentRouteResult FrameRestricted(std::string message, std::string recovery);
+ AgentRouteResult PermissionBlocked(std::string message, std::string recovery);
+-AgentRouteResult VerificationFailed(std::string message,
+-                                    std::string recovery);
++AgentRouteResult VerificationFailed(std::string message, std::string recovery);
+ AgentRouteResult RepeatedAction(std::string message, std::string recovery);
+ 
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

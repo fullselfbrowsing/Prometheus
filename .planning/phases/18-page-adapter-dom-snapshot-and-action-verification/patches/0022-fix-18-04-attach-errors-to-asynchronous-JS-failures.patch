@@ -1,0 +1,84 @@
+From ba2b5a8988631056f62f24197549681f83216fc9 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 08:33:57 -0500
+Subject: [PATCH 22/38] fix(18-04): attach errors to asynchronous JS failures
+
+- populate javascript_error for timeout and stale-document outcomes
+- preserve typed route failures while keeping changed_state content-free
+- cover stale result payload mapping in focused unit tests
+---
+ .../prometheus/prometheus_page_js_executor.cc  | 11 ++++++++---
+ .../prometheus_page_js_executor_unittest.cc    | 18 ++++++++++++++++++
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor.cc b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+index 497f440c73..d0babd2411 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor.cc
++++ b/chrome/browser/prometheus/prometheus_page_js_executor.cc
+@@ -114,9 +114,11 @@ void PrometheusPageJsExecutor::OnTimeout() {
+     Complete(StaleDocumentFailure());
+     return;
+   }
+-  Complete(VerificationFailed(
++  AgentRouteResult result = VerificationFailed(
+       "Script execution timed out",
+-      "Reduce script complexity or split into smaller execute_js calls"));
++      "Reduce script complexity or split into smaller execute_js calls");
++  result.page_result.emplace().javascript_error = "Script execution timed out";
++  Complete(std::move(result));
+ }
+ 
+ void PrometheusPageJsExecutor::OnDisconnected() {
+@@ -139,10 +141,13 @@ void PrometheusPageJsExecutor::Complete(AgentRouteResult result) {
+ }
+ 
+ AgentRouteResult PrometheusPageJsExecutor::StaleDocumentFailure() const {
+-  return AgentRouteResult::Failure(
++  AgentRouteResult result = AgentRouteResult::Failure(
+       AgentErrorCode::kStaleTarget,
+       "Target frame was destroyed during script execution",
+       "Re-resolve the frame and retry execute_js");
++  result.page_result.emplace().javascript_error =
++      "Target frame was destroyed during script execution";
++  return result;
+ }
+ 
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+index eb32059c0b..c595f65908 100644
+--- a/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
++++ b/chrome/browser/prometheus/prometheus_page_js_executor_unittest.cc
+@@ -37,6 +37,11 @@ class PrometheusPageJsExecutorTestPeer {
+                        AgentRouteResult result) {
+     executor.Complete(std::move(result));
+   }
++
++  static AgentRouteResult StaleDocumentFailure(
++      const PrometheusPageJsExecutor& executor) {
++    return executor.StaleDocumentFailure();
++  }
+ };
+ 
+ namespace {
+@@ -112,5 +117,18 @@ TEST(PrometheusPageJsExecutorTest, CompletesExactlyOnce) {
+   EXPECT_EQ(1, completion_count);
+ }
+ 
++TEST(PrometheusPageJsExecutorTest, StaleFailureIncludesJavascriptError) {
++  scoped_refptr<PrometheusPageJsExecutor> executor =
++      PrometheusPageJsExecutorTestPeer::Create();
++
++  AgentRouteResult result =
++      PrometheusPageJsExecutorTestPeer::StaleDocumentFailure(*executor);
++
++  EXPECT_FALSE(result.ok);
++  EXPECT_EQ(AgentErrorCode::kStaleTarget, result.error_code);
++  ASSERT_TRUE(result.page_result.has_value());
++  EXPECT_FALSE(result.page_result->javascript_error.empty());
++}
++
+ }  // namespace
+ }  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+

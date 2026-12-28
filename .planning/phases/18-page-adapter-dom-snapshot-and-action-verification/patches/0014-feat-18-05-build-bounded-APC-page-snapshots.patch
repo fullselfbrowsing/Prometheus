@@ -1,0 +1,580 @@
+From d6b1cf3888966a47de1b9c466fa6b88fa83311d7 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:46:21 -0500
+Subject: [PATCH 14/38] feat(18-05): build bounded APC page snapshots
+
+- transform APC nodes into frame-aware full and compact JSON
+- preserve valid JSON while enforcing node and byte bounds
+- parse document-scoped refs through FindNodeWithID
+---
+ chrome/browser/prometheus/BUILD.gn            |   4 +
+ .../prometheus/prometheus_page_snapshot.cc    | 458 ++++++++++++++++++
+ .../prometheus/prometheus_page_snapshot.h     |  69 +++
+ 3 files changed, 531 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_snapshot.cc
+ create mode 100644 chrome/browser/prometheus/prometheus_page_snapshot.h
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 13e14c3d1d..8d8ef179f0 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -131,6 +131,8 @@ source_set("prometheus_page_adapter") {
+     "prometheus_page_adapter.h",
+     "prometheus_page_error.cc",
+     "prometheus_page_error.h",
++    "prometheus_page_snapshot.cc",
++    "prometheus_page_snapshot.h",
+   ]
+ 
+   deps = [
+@@ -138,6 +140,8 @@ source_set("prometheus_page_adapter") {
+     ":prometheus_agent_session",
+     "//base",
+     "//components/content_extraction/content/browser",
++    "//components/optimization_guide/content/browser",
++    "//components/optimization_guide/proto:optimization_guide_proto",
+     "//components/tabs:public",
+     "//content/public/browser",
+     "//services/network/public/mojom",
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot.cc b/chrome/browser/prometheus/prometheus_page_snapshot.cc
+new file mode 100644
+index 0000000000..55751b6c68
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_snapshot.cc
+@@ -0,0 +1,458 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/prometheus/prometheus_page_snapshot.h"
++
++#include <algorithm>
++#include <iterator>
++#include <limits>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/check.h"
++#include "base/json/json_writer.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++#include "components/optimization_guide/content/browser/page_content_proto_util.h"
++#include "components/optimization_guide/proto/features/common_quality_data.pb.h"
++
++namespace prometheus {
++
++namespace {
++
++using optimization_guide::proto::AnnotatedPageContent;
++using optimization_guide::proto::AnnotatedRole;
++using optimization_guide::proto::ContentAttributes;
++using optimization_guide::proto::ContentAttributeType;
++using optimization_guide::proto::ContentNode;
++
++constexpr size_t kDefaultFullMaxNodes = 500;
++constexpr size_t kDefaultCompactMaxNodes = 120;
++constexpr size_t kMaxNameBytes = 80;
++constexpr size_t kMaxTextSnippetBytes = 200;
++constexpr size_t kMaxInputValueBytes = 200;
++constexpr size_t kMinimumJsonBytes = 2;
++
++std::string BoundUtf8(std::string_view value, size_t max_bytes) {
++  return std::string(base::TruncateUTF8ToByteSize(value, max_bytes));
++}
++
++std::string NormalizeEnumName(std::string value, std::string_view prefix) {
++  if (base::StartsWith(value, prefix)) {
++    value.erase(0, prefix.size());
++  }
++  return base::ToLowerASCII(value);
++}
++
++std::string TagForType(ContentAttributeType type) {
++  switch (type) {
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_UNKNOWN:
++      return "unknown";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_ROOT:
++      return "root";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_CONTAINER:
++      return "container";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME:
++      return "iframe";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_PARAGRAPH:
++      return "paragraph";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_HEADING:
++      return "heading";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_TEXT:
++      return "text";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_ANCHOR:
++      return "anchor";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_IMAGE:
++      return "image";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_SVG_ROOT:
++      return "svg";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_CANVAS:
++      return "canvas";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_VIDEO:
++      return "video";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_ORDERED_LIST:
++      return "ordered_list";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_UNORDERED_LIST:
++      return "unordered_list";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_LIST_ITEM:
++      return "list_item";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_FORM:
++      return "form";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL:
++      return "form_control";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_TABLE:
++      return "table";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_TABLE_ROW:
++      return "table_row";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_TABLE_CELL:
++      return "table_cell";
++    default:
++      return "unknown";
++  }
++}
++
++std::string LandmarkRole(const ContentAttributes& attributes) {
++  for (int role_value : attributes.annotated_roles()) {
++    const AnnotatedRole role = static_cast<AnnotatedRole>(role_value);
++    switch (role) {
++      case optimization_guide::proto::ANNOTATED_ROLE_HEADER:
++        return "header";
++      case optimization_guide::proto::ANNOTATED_ROLE_NAV:
++        return "navigation";
++      case optimization_guide::proto::ANNOTATED_ROLE_SEARCH:
++        return "search";
++      case optimization_guide::proto::ANNOTATED_ROLE_MAIN:
++        return "main";
++      case optimization_guide::proto::ANNOTATED_ROLE_ARTICLE:
++        return "article";
++      case optimization_guide::proto::ANNOTATED_ROLE_SECTION:
++        return "section";
++      case optimization_guide::proto::ANNOTATED_ROLE_ASIDE:
++        return "complementary";
++      case optimization_guide::proto::ANNOTATED_ROLE_FOOTER:
++        return "footer";
++      case optimization_guide::proto::ANNOTATED_ROLE_UNKNOWN:
++      case optimization_guide::proto::ANNOTATED_ROLE_CONTENT_HIDDEN:
++      case optimization_guide::proto::ANNOTATED_ROLE_PAID_CONTENT:
++        break;
++      default:
++        break;
++    }
++  }
++  return std::string();
++}
++
++std::string RoleForNode(const ContentAttributes& attributes) {
++  if (attributes.has_aria_role() &&
++      attributes.aria_role() != optimization_guide::proto::AX_ROLE_NONE) {
++    return NormalizeEnumName(
++        optimization_guide::proto::AXRole_Name(attributes.aria_role()),
++        "AX_ROLE_");
++  }
++  std::string landmark = LandmarkRole(attributes);
++  if (!landmark.empty()) {
++    return landmark;
++  }
++  switch (attributes.attribute_type()) {
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_HEADING:
++      return "heading";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_ANCHOR:
++      return "link";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_FORM:
++      return "form";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL:
++      return "form_control";
++    case optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME:
++      return "iframe";
++    default:
++      return std::string();
++  }
++}
++
++bool IsCheckboxOrRadio(
++    optimization_guide::proto::FormControlType control_type) {
++  return control_type ==
++             optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_CHECKBOX ||
++         control_type ==
++             optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_RADIO;
++}
++
++PrometheusSnapshotNode BuildNode(const ContentAttributes& attributes,
++                                 std::string_view document_token) {
++  PrometheusSnapshotNode node;
++  node.frame_token = std::string(document_token);
++  node.tag = TagForType(attributes.attribute_type());
++  node.role = RoleForNode(attributes);
++  if (attributes.has_common_ancestor_dom_node_id() && !document_token.empty()) {
++    node.ref = base::StrCat(
++        {document_token, ":",
++         base::NumberToString(attributes.common_ancestor_dom_node_id())});
++  }
++
++  if (!attributes.label().empty()) {
++    node.name = BoundUtf8(attributes.label(), kMaxNameBytes);
++  } else if (attributes.has_text_data() &&
++             !attributes.text_data().text_content().empty()) {
++    node.name = BoundUtf8(attributes.text_data().text_content(), kMaxNameBytes);
++  } else if (attributes.has_form_control_data()) {
++    node.name =
++        BoundUtf8(attributes.form_control_data().field_name(), kMaxNameBytes);
++  }
++  if (attributes.has_text_data()) {
++    node.text_snippet =
++        BoundUtf8(attributes.text_data().text_content(), kMaxTextSnippetBytes);
++  }
++
++  node.selector_hint = node.tag;
++  if (!node.role.empty()) {
++    node.selector_hint =
++        base::StrCat({node.selector_hint, "[role=", node.role, "]"});
++  }
++  if (!node.name.empty()) {
++    node.selector_hint =
++        base::StrCat({node.selector_hint, "[name=", node.name, "]"});
++  }
++
++  if (attributes.has_interaction_info()) {
++    const auto& interaction = attributes.interaction_info();
++    node.disabled = interaction.is_disabled();
++    node.focusable = interaction.is_focusable();
++    node.clickable = !interaction.clickability_reasons().empty();
++  }
++
++  if (attributes.attribute_type() ==
++          optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL &&
++      attributes.has_form_control_data()) {
++    const auto& form_control = attributes.form_control_data();
++    node.input_value =
++        BoundUtf8(form_control.field_value(), kMaxInputValueBytes);
++    if (form_control.form_control_type() !=
++        optimization_guide::proto::FORM_CONTROL_TYPE_UNSPECIFIED) {
++      node.input_type =
++          NormalizeEnumName(optimization_guide::proto::FormControlType_Name(
++                                form_control.form_control_type()),
++                            "FORM_CONTROL_TYPE_");
++    }
++    if (IsCheckboxOrRadio(form_control.form_control_type())) {
++      node.checked = form_control.is_checked();
++    }
++    node.required = form_control.is_required();
++    node.readonly = form_control.is_readonly();
++  }
++
++  if (attributes.attribute_type() ==
++          optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME &&
++      attributes.has_iframe_data() &&
++      attributes.iframe_data().has_redacted_frame_metadata()) {
++    node.frame_restricted = true;
++    node.frame_restricted_reason =
++        optimization_guide::proto::IframeData_RedactedFrameMetadata_Reason_Name(
++            attributes.iframe_data().redacted_frame_metadata().reason());
++  }
++  return node;
++}
++
++bool IsCompactNode(const ContentAttributes& attributes,
++                   const PrometheusSnapshotNode& node) {
++  return node.focusable || node.clickable || node.frame_restricted ||
++         attributes.attribute_type() ==
++             optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL ||
++         attributes.attribute_type() ==
++             optimization_guide::proto::CONTENT_ATTRIBUTE_ANCHOR ||
++         attributes.attribute_type() ==
++             optimization_guide::proto::CONTENT_ATTRIBUTE_HEADING ||
++         !LandmarkRole(attributes).empty();
++}
++
++base::DictValue NodeToValue(const PrometheusSnapshotNode& node) {
++  base::DictValue value;
++  if (!node.ref.empty()) {
++    value.Set("ref", node.ref);
++  }
++  if (!node.frame_token.empty()) {
++    value.Set("frame", node.frame_token);
++  }
++  if (!node.tag.empty()) {
++    value.Set("tag", node.tag);
++  }
++  if (!node.role.empty()) {
++    value.Set("role", node.role);
++  }
++  if (!node.name.empty()) {
++    value.Set("name", node.name);
++  }
++  if (!node.text_snippet.empty()) {
++    value.Set("text_snippet", node.text_snippet);
++  }
++  if (!node.selector_hint.empty()) {
++    value.Set("selector_hint", node.selector_hint);
++  }
++  if (node.disabled) {
++    value.Set("disabled", true);
++  }
++  if (node.focusable) {
++    value.Set("focusable", true);
++  }
++  if (node.clickable) {
++    value.Set("clickable", true);
++  }
++  if (node.input_value.has_value()) {
++    value.Set("input_value", *node.input_value);
++  }
++  if (node.input_type.has_value()) {
++    value.Set("input_type", *node.input_type);
++  }
++  if (node.checked.has_value()) {
++    value.Set("checked", *node.checked);
++  }
++  if (node.required) {
++    value.Set("required", true);
++  }
++  if (node.readonly) {
++    value.Set("readonly", true);
++  }
++  if (node.frame_restricted) {
++    value.Set("frame_restricted", true);
++    if (!node.frame_restricted_reason.empty()) {
++      value.Set("frame_restricted_reason", node.frame_restricted_reason);
++    }
++  }
++  return value;
++}
++
++class SnapshotWalker {
++ public:
++  SnapshotWalker(bool compact, size_t max_nodes)
++      : compact_(compact), max_nodes_(max_nodes) {}
++
++  void Walk(const ContentNode& content_node, std::string_view document_token) {
++    if (!content_node.has_content_attributes()) {
++      for (const ContentNode& child : content_node.children_nodes()) {
++        Walk(child, document_token);
++      }
++      return;
++    }
++
++    const ContentAttributes& attributes = content_node.content_attributes();
++    PrometheusSnapshotNode node = BuildNode(attributes, document_token);
++    const bool emit = !compact_ || IsCompactNode(attributes, node);
++    if (emit) {
++      if (nodes_.size() < max_nodes_) {
++        nodes_.Append(NodeToValue(node));
++      } else {
++        truncated_ = true;
++        ++omitted_count_;
++      }
++    } else {
++      ++omitted_count_;
++    }
++
++    if (node.frame_restricted) {
++      return;
++    }
++
++    std::string_view child_document_token = document_token;
++    if (attributes.attribute_type() ==
++            optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME &&
++        attributes.has_iframe_data() &&
++        attributes.iframe_data().has_frame_data() &&
++        attributes.iframe_data().frame_data().has_document_identifier() &&
++        !attributes.iframe_data()
++             .frame_data()
++             .document_identifier()
++             .serialized_token()
++             .empty()) {
++      child_document_token = attributes.iframe_data()
++                                 .frame_data()
++                                 .document_identifier()
++                                 .serialized_token();
++    }
++    for (const ContentNode& child : content_node.children_nodes()) {
++      Walk(child, child_document_token);
++    }
++  }
++
++  base::ListValue TakeNodes() { return std::move(nodes_); }
++  bool truncated() const { return truncated_; }
++  size_t omitted_count() const { return omitted_count_; }
++
++ private:
++  const bool compact_;
++  const size_t max_nodes_;
++  base::ListValue nodes_;
++  bool truncated_ = false;
++  size_t omitted_count_ = 0;
++};
++
++std::string SerializeBounded(base::ListValue nodes,
++                             size_t max_chars,
++                             bool* truncated,
++                             size_t* omitted_count) {
++  const size_t effective_max_chars = std::max(max_chars, kMinimumJsonBytes);
++  std::string json = base::WriteJson(nodes).value_or("[]");
++  while (json.size() > effective_max_chars && !nodes.empty()) {
++    nodes.erase(std::prev(nodes.end()));
++    ++*omitted_count;
++    *truncated = true;
++    json = base::WriteJson(nodes).value_or("[]");
++  }
++  return json;
++}
++
++}  // namespace
++
++std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
++                              const std::string& primary_document_token,
++                              bool compact,
++                              size_t max_nodes,
++                              bool* out_truncated,
++                              size_t* out_omitted_count) {
++  return BuildSnapshotJson(page_content, primary_document_token, compact,
++                           max_nodes, std::numeric_limits<size_t>::max(),
++                           out_truncated, out_omitted_count);
++}
++
++std::string BuildSnapshotJson(const AnnotatedPageContent& page_content,
++                              const std::string& primary_document_token,
++                              bool compact,
++                              size_t max_nodes,
++                              size_t max_chars,
++                              bool* out_truncated,
++                              size_t* out_omitted_count) {
++  CHECK(out_truncated);
++  CHECK(out_omitted_count);
++  *out_truncated = false;
++  *out_omitted_count = 0;
++
++  if (!page_content.has_root_node()) {
++    return "[]";
++  }
++  std::string document_token = primary_document_token;
++  if (document_token.empty() && page_content.has_main_frame_data() &&
++      page_content.main_frame_data().has_document_identifier()) {
++    document_token =
++        page_content.main_frame_data().document_identifier().serialized_token();
++  }
++  const size_t effective_max_nodes =
++      max_nodes > 0
++          ? max_nodes
++          : (compact ? kDefaultCompactMaxNodes : kDefaultFullMaxNodes);
++  SnapshotWalker walker(compact, effective_max_nodes);
++  walker.Walk(page_content.root_node(), document_token);
++  *out_truncated = walker.truncated();
++  *out_omitted_count = walker.omitted_count();
++  return SerializeBounded(walker.TakeNodes(), max_chars, out_truncated,
++                          out_omitted_count);
++}
++
++const ContentNode* ResolveSnapshotNodeRef(
++    const AnnotatedPageContent& page_content,
++    std::string_view ref,
++    optimization_guide::proto::DocumentIdentifier* out_document_identifier) {
++  const size_t separator = ref.rfind(':');
++  if (separator == std::string_view::npos || separator == 0 ||
++      separator + 1 >= ref.size()) {
++    return nullptr;
++  }
++  int dom_node_id = 0;
++  if (!base::StringToInt(ref.substr(separator + 1), &dom_node_id)) {
++    return nullptr;
++  }
++  std::optional<optimization_guide::TargetNodeInfo> target =
++      optimization_guide::FindNodeWithID(page_content, ref.substr(0, separator),
++                                         dom_node_id);
++  if (!target.has_value()) {
++    return nullptr;
++  }
++  if (out_document_identifier) {
++    *out_document_identifier = target->document_identifier;
++  }
++  return target->node;
++}
++
++}  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot.h b/chrome/browser/prometheus/prometheus_page_snapshot.h
+new file mode 100644
+index 0000000000..72c83fceed
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_snapshot.h
+@@ -0,0 +1,69 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_SNAPSHOT_H_
++#define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_SNAPSHOT_H_
++
++#include <cstddef>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace optimization_guide::proto {
++class AnnotatedPageContent;
++class ContentNode;
++class DocumentIdentifier;
++}  // namespace optimization_guide::proto
++
++namespace prometheus {
++
++struct PrometheusSnapshotNode {
++  std::string ref;
++  std::string frame_token;
++  std::string tag;
++  std::string role;
++  std::string name;
++  std::string text_snippet;
++  std::string selector_hint;
++  bool disabled = false;
++  bool focusable = false;
++  bool clickable = false;
++  std::optional<std::string> input_value;
++  std::optional<std::string> input_type;
++  std::optional<bool> checked;
++  bool required = false;
++  bool readonly = false;
++  bool frame_restricted = false;
++  std::string frame_restricted_reason;
++};
++
++std::string BuildSnapshotJson(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    bool compact,
++    size_t max_nodes,
++    bool* out_truncated,
++    size_t* out_omitted_count);
++
++// Applies both node and serialized-byte bounds. The minimum returned JSON
++// envelope is the two-byte empty array, even when `max_chars` is smaller.
++std::string BuildSnapshotJson(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    bool compact,
++    size_t max_nodes,
++    size_t max_chars,
++    bool* out_truncated,
++    size_t* out_omitted_count);
++
++// Re-resolves a document-scoped snapshot ref against the supplied fresh APC.
++// Returns null when the ref is malformed, stale, or belongs to another APC.
++const optimization_guide::proto::ContentNode* ResolveSnapshotNodeRef(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    std::string_view ref,
++    optimization_guide::proto::DocumentIdentifier* out_document_identifier);
++
++}  // namespace prometheus
++
++#endif  // CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_SNAPSHOT_H_
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,304 @@
+From d2c007a7bfda67c0712627507604108ab900e51c Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 08:55:09 -0500
+Subject: [PATCH 23/38] feat(18-06): add renderer action IPC contract
+
+- extend PrometheusRenderFrame with typed action requests and results
+- lazily delegate renderer action calls through a Prometheus dispatcher
+- add the dispatcher boundary to the existing renderer target
+---
+ chrome/common/prometheus_render_frame.mojom   | 23 +++++
+ chrome/renderer/BUILD.gn                      |  2 +
+ .../renderer/prometheus_action_dispatcher.cc  | 45 ++++++++++
+ .../renderer/prometheus_action_dispatcher.h   | 84 +++++++++++++++++++
+ .../prometheus_render_frame_observer.cc       | 27 ++++++
+ .../prometheus_render_frame_observer.h        | 14 ++++
+ 6 files changed, 195 insertions(+)
+ create mode 100644 chrome/renderer/prometheus_action_dispatcher.cc
+ create mode 100644 chrome/renderer/prometheus_action_dispatcher.h
+
+diff --git a/chrome/common/prometheus_render_frame.mojom b/chrome/common/prometheus_render_frame.mojom
+index 887dbeec20..c8356d63c5 100644
+--- a/chrome/common/prometheus_render_frame.mojom
++++ b/chrome/common/prometheus_render_frame.mojom
+@@ -12,8 +12,31 @@ struct PrometheusScriptResult {
+   string error_message;
+ };
+ 
++enum PrometheusActionKind {
++  kClick,
++  kHover,
++  kTypeText,
++  kClear,
++  kSelectOption,
++  kScroll,
++  kPressKey,
++};
++
++struct PrometheusActionResult {
++  bool ok;
++  string error_message;
++  bool value_changed;
++};
++
+ // Frame-associated renderer operations used by the Prometheus page adapter.
+ interface PrometheusRenderFrame {
+   ExecuteScript(mojo_base.mojom.String16 script, bool expects_mutation)
+       => (PrometheusScriptResult result);
++  PerformAction(PrometheusActionKind kind,
++                string element_ref,
++                string text,
++                string key,
++                string option_value,
++                int32 scroll_delta_x,
++                int32 scroll_delta_y) => (PrometheusActionResult result);
+ };
+diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
+index bd82489a59..2c7db50bd6 100644
+--- a/chrome/renderer/BUILD.gn
++++ b/chrome/renderer/BUILD.gn
+@@ -86,6 +86,8 @@ static_library("renderer") {
+     "plugins/non_loadable_plugin_placeholder.h",
+     "plugins/pdf_plugin_placeholder.cc",
+     "plugins/pdf_plugin_placeholder.h",
++    "prometheus_action_dispatcher.cc",
++    "prometheus_action_dispatcher.h",
+     "prometheus_render_frame_observer.cc",
+     "prometheus_render_frame_observer.h",
+     "supervised_user/supervised_user_error_page_controller.cc",
+diff --git a/chrome/renderer/prometheus_action_dispatcher.cc b/chrome/renderer/prometheus_action_dispatcher.cc
+new file mode 100644
+index 0000000000..c9c3f3f32b
+--- /dev/null
++++ b/chrome/renderer/prometheus_action_dispatcher.cc
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/renderer/prometheus_action_dispatcher.h"
++
++#include <utility>
++
++#include "chrome/common/prometheus_render_frame.mojom.h"
++#include "content/public/renderer/render_frame.h"
++
++namespace prometheus {
++
++namespace {
++
++chrome::mojom::PrometheusActionResultPtr ActionFailure(
++    std::string error_message) {
++  auto result = chrome::mojom::PrometheusActionResult::New();
++  result->ok = false;
++  result->error_message = std::move(error_message);
++  result->value_changed = false;
++  return result;
++}
++
++}  // namespace
++
++PrometheusActionDispatcher::PrometheusActionDispatcher(
++    content::RenderFrame* render_frame)
++    : render_frame_(render_frame) {}
++
++PrometheusActionDispatcher::~PrometheusActionDispatcher() = default;
++
++chrome::mojom::PrometheusActionResultPtr
++PrometheusActionDispatcher::PerformAction(
++    chrome::mojom::PrometheusActionKind kind,
++    const std::string& element_ref,
++    const std::string& text,
++    const std::string& key,
++    const std::string& option_value,
++    int32_t scroll_delta_x,
++    int32_t scroll_delta_y) {
++  return ActionFailure("Action dispatcher is not implemented");
++}
++
++}  // namespace prometheus
+diff --git a/chrome/renderer/prometheus_action_dispatcher.h b/chrome/renderer/prometheus_action_dispatcher.h
+new file mode 100644
+index 0000000000..19a297fb5a
+--- /dev/null
++++ b/chrome/renderer/prometheus_action_dispatcher.h
+@@ -0,0 +1,84 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_RENDERER_PROMETHEUS_ACTION_DISPATCHER_H_
++#define CHROME_RENDERER_PROMETHEUS_ACTION_DISPATCHER_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/common/prometheus_render_frame.mojom-forward.h"
++
++namespace blink {
++class WebElement;
++class WebNode;
++}  // namespace blink
++
++namespace content {
++class RenderFrame;
++}  // namespace content
++
++namespace prometheus {
++
++// Resolves document-scoped snapshot references in one renderer frame and
++// dispatches verified page actions through Blink's public Web APIs.
++class PrometheusActionDispatcher {
++ public:
++  explicit PrometheusActionDispatcher(content::RenderFrame* render_frame);
++  PrometheusActionDispatcher(const PrometheusActionDispatcher&) = delete;
++  PrometheusActionDispatcher& operator=(const PrometheusActionDispatcher&) =
++      delete;
++  ~PrometheusActionDispatcher();
++
++  chrome::mojom::PrometheusActionResultPtr PerformAction(
++      chrome::mojom::PrometheusActionKind kind,
++      const std::string& element_ref,
++      const std::string& text,
++      const std::string& key,
++      const std::string& option_value,
++      int32_t scroll_delta_x,
++      int32_t scroll_delta_y);
++
++  static std::optional<int32_t> ParseDomNodeIdForTesting(
++      std::string_view element_ref);
++
++ private:
++  static std::optional<int32_t> ParseDomNodeId(
++      std::string_view element_ref);
++  blink::WebNode ResolveRef(const std::string& element_ref);
++  blink::WebElement ResolveVisibleElement(
++      const std::string& element_ref,
++      chrome::mojom::PrometheusActionResultPtr* error);
++
++  chrome::mojom::PrometheusActionResultPtr DispatchClick(
++      const std::string& element_ref);
++  chrome::mojom::PrometheusActionResultPtr DispatchHover(
++      const std::string& element_ref);
++  chrome::mojom::PrometheusActionResultPtr DispatchTypeText(
++      const std::string& element_ref,
++      const std::string& text);
++  chrome::mojom::PrometheusActionResultPtr DispatchClear(
++      const std::string& element_ref);
++  chrome::mojom::PrometheusActionResultPtr DispatchSelectOption(
++      const std::string& element_ref,
++      const std::string& option_value);
++  chrome::mojom::PrometheusActionResultPtr DispatchScroll(
++      const std::string& element_ref,
++      int32_t scroll_delta_x,
++      int32_t scroll_delta_y);
++  chrome::mojom::PrometheusActionResultPtr DispatchPressKey(
++      const std::string& element_ref,
++      const std::string& key);
++
++  raw_ptr<content::RenderFrame> render_frame_;
++  base::WeakPtrFactory<PrometheusActionDispatcher> weak_ptr_factory_{this};
++};
++
++}  // namespace prometheus
++
++#endif  // CHROME_RENDERER_PROMETHEUS_ACTION_DISPATCHER_H_
+diff --git a/chrome/renderer/prometheus_render_frame_observer.cc b/chrome/renderer/prometheus_render_frame_observer.cc
+index 2c6b954863..ac7e73d294 100644
+--- a/chrome/renderer/prometheus_render_frame_observer.cc
++++ b/chrome/renderer/prometheus_render_frame_observer.cc
+@@ -11,6 +11,7 @@
+ #include "base/functional/bind.h"
+ #include "base/json/json_writer.h"
+ #include "chrome/common/chrome_isolated_world_ids.h"
++#include "chrome/renderer/prometheus_action_dispatcher.h"
+ #include "content/public/renderer/render_frame.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+ #include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
+@@ -75,6 +76,32 @@ void PrometheusRenderFrameObserver::ExecuteScript(
+       blink::mojom::PromiseResultOption::kAwait);
+ }
+ 
++void PrometheusRenderFrameObserver::PerformAction(
++    chrome::mojom::PrometheusActionKind kind,
++    const std::string& element_ref,
++    const std::string& text,
++    const std::string& key,
++    const std::string& option_value,
++    int32_t scroll_delta_x,
++    int32_t scroll_delta_y,
++    PerformActionCallback callback) {
++  if (!action_dispatcher_) {
++    action_dispatcher_ =
++        std::make_unique<PrometheusActionDispatcher>(render_frame());
++  }
++
++  base::WeakPtr<PrometheusRenderFrameObserver> weak_this =
++      weak_ptr_factory_.GetWeakPtr();
++  chrome::mojom::PrometheusActionResultPtr result =
++      action_dispatcher_->PerformAction(kind, element_ref, text, key,
++                                        option_value, scroll_delta_x,
++                                        scroll_delta_y);
++  if (!weak_this) {
++    return;
++  }
++  std::move(callback).Run(std::move(result));
++}
++
+ void PrometheusRenderFrameObserver::OnDestruct() {
+   delete this;
+ }
+diff --git a/chrome/renderer/prometheus_render_frame_observer.h b/chrome/renderer/prometheus_render_frame_observer.h
+index adc912d8a0..29e1d5c1d4 100644
+--- a/chrome/renderer/prometheus_render_frame_observer.h
++++ b/chrome/renderer/prometheus_render_frame_observer.h
+@@ -5,7 +5,10 @@
+ #ifndef CHROME_RENDERER_PROMETHEUS_RENDER_FRAME_OBSERVER_H_
+ #define CHROME_RENDERER_PROMETHEUS_RENDER_FRAME_OBSERVER_H_
+ 
++#include <cstdint>
++#include <memory>
+ #include <optional>
++#include <string>
+ 
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+@@ -21,6 +24,8 @@ class RenderFrame;
+ 
+ namespace prometheus {
+ 
++class PrometheusActionDispatcher;
++
+ class PrometheusRenderFrameObserver
+     : public content::RenderFrameObserver,
+       public chrome::mojom::PrometheusRenderFrame {
+@@ -35,6 +40,14 @@ class PrometheusRenderFrameObserver
+   void ExecuteScript(const std::u16string& script,
+                      bool expects_mutation,
+                      ExecuteScriptCallback callback) override;
++  void PerformAction(chrome::mojom::PrometheusActionKind kind,
++                     const std::string& element_ref,
++                     const std::string& text,
++                     const std::string& key,
++                     const std::string& option_value,
++                     int32_t scroll_delta_x,
++                     int32_t scroll_delta_y,
++                     PerformActionCallback callback) override;
+ 
+  private:
+   // content::RenderFrameObserver:
+@@ -48,6 +61,7 @@ class PrometheusRenderFrameObserver
+                         base::TimeTicks start_time);
+ 
+   mojo::AssociatedReceiverSet<chrome::mojom::PrometheusRenderFrame> receivers_;
++  std::unique_ptr<PrometheusActionDispatcher> action_dispatcher_;
+   base::WeakPtrFactory<PrometheusRenderFrameObserver> weak_ptr_factory_{this};
+ };
+ 
+-- 
+2.54.0 (Apple Git-157)
+

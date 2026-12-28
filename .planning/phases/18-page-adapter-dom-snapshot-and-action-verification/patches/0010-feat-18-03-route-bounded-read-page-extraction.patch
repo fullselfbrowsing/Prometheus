@@ -1,0 +1,414 @@
+From 9c47bd9cad4628e323f79c978fa5cf3d0bc3a0c5 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:16:32 -0500
+Subject: [PATCH 10/38] feat(18-03): route bounded read page extraction
+
+- validate session target and tab ownership before page access
+- extract visible text asynchronously with GetInnerText
+- return bounded content only in page_result
+- finalize audit metadata exactly once through callback dispatch
+---
+ chrome/browser/prometheus/BUILD.gn            |  2 +
+ .../prometheus/prometheus_agent_service.cc    | 94 ++++++++++++++++++-
+ .../prometheus/prometheus_agent_service.h     | 19 +++-
+ .../prometheus_agent_service_browsertest.cc   |  5 +-
+ .../prometheus/prometheus_page_adapter.cc     | 63 ++++++++++++-
+ .../prometheus/prometheus_page_adapter.h      | 12 +++
+ .../prometheus_page_adapter_browsertest.cc    |  5 +-
+ 7 files changed, 193 insertions(+), 7 deletions(-)
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 520d622d9f..13fb81d330 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -137,6 +137,7 @@ source_set("prometheus_page_adapter") {
+     ":prometheus_agent_route",
+     ":prometheus_agent_session",
+     "//base",
++    "//components/content_extraction/content/browser",
+     "//components/tabs:public",
+     "//content/public/browser",
+     "//services/network/public/mojom",
+@@ -155,6 +156,7 @@ source_set("prometheus_agent_service") {
+     ":prometheus_agent_route",
+     ":prometheus_agent_session",
+     ":prometheus_agent_tab_data",
++    ":prometheus_page_adapter",
+     ":prometheus_tab_commands",
+     "//base",
+     "//chrome/browser/tab_list",
+diff --git a/chrome/browser/prometheus/prometheus_agent_service.cc b/chrome/browser/prometheus/prometheus_agent_service.cc
+index 2fe6bbd091..008280c403 100644
+--- a/chrome/browser/prometheus/prometheus_agent_service.cc
++++ b/chrome/browser/prometheus/prometheus_agent_service.cc
+@@ -13,6 +13,7 @@
+ #include "base/check.h"
+ #include "base/functional/bind.h"
+ #include "chrome/browser/prometheus/prometheus_agent_tab_data.h"
++#include "chrome/browser/prometheus/prometheus_page_adapter.h"
+ #include "chrome/browser/prometheus/prometheus_tab_commands.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_collection.h"
+@@ -77,6 +78,27 @@ bool IsAllowedAgentNavigationUrl(const GURL& url) {
+   return url.SchemeIs("about") && url.path() == "blank";
+ }
+ 
++bool IsPageRoute(AgentRouteName route_name) {
++  switch (route_name) {
++    case AgentRouteName::kReadPage:
++    case AgentRouteName::kGetDomSnapshot:
++    case AgentRouteName::kGetPageSnapshot:
++    case AgentRouteName::kExecuteJs:
++    case AgentRouteName::kClick:
++    case AgentRouteName::kTypeText:
++    case AgentRouteName::kPressKey:
++    case AgentRouteName::kScroll:
++    case AgentRouteName::kHover:
++    case AgentRouteName::kSelectOption:
++    case AgentRouteName::kClear:
++    case AgentRouteName::kDrag:
++    case AgentRouteName::kDropFile:
++      return true;
++    default:
++      return false;
++  }
++}
++
+ std::vector<std::string> ListTabMetadata(TabListInterface* tab_list) {
+   std::vector<std::string> changed_state;
+   for (tabs::TabInterface* tab : tab_list->GetAllTabs()) {
+@@ -125,7 +147,8 @@ PrometheusAgentService::PrometheusAgentService(
+     AgentSessionRegistry* session_registry,
+     NowCallback now_callback)
+     : session_registry_(session_registry),
+-      now_callback_(std::move(now_callback)) {
++      now_callback_(std::move(now_callback)),
++      page_adapter_(std::make_unique<PrometheusPageAdapter>()) {
+   CHECK(session_registry_);
+   CHECK(now_callback_);
+ }
+@@ -142,7 +165,17 @@ AgentRouteResult PrometheusAgentService::CloseSession(
+   return session_registry_->CloseSession(session_id);
+ }
+ 
+-AgentRouteResult PrometheusAgentService::ExecuteRoute(
++void PrometheusAgentService::ExecuteRoute(BrowserWindowInterface* browser,
++                                          const AgentRouteRequest& request,
++                                          RouteCallback callback) {
++  if (IsPageRoute(request.route_name)) {
++    ExecutePageRoute(browser, request, std::move(callback));
++    return;
++  }
++  std::move(callback).Run(ExecuteRouteSynchronously(browser, request));
++}
++
++AgentRouteResult PrometheusAgentService::ExecuteRouteSynchronously(
+     BrowserWindowInterface* browser,
+     const AgentRouteRequest& request) {
+   const base::Time timestamp = Now();
+@@ -406,6 +439,63 @@ AgentRouteResult PrometheusAgentService::ExecuteRoute(
+   }
+ }
+ 
++void PrometheusAgentService::ExecutePageRoute(
++    BrowserWindowInterface* browser,
++    const AgentRouteRequest& request,
++    RouteCallback callback) {
++  const base::Time timestamp = Now();
++  const base::TimeTicks started_at = base::TimeTicks::Now();
++  AgentSessionResult session_result =
++      session_registry_->ValidateSession(request.session_id, timestamp);
++  if (!session_result.route_result.ok) {
++    OnPageRouteComplete(request, timestamp, started_at, std::move(callback),
++                        std::move(session_result.route_result));
++    return;
++  }
++  CHECK(session_result.session.has_value());
++
++  AgentRouteResult touch_result =
++      session_registry_->TouchSession(request.session_id, Now());
++  if (!touch_result.ok) {
++    OnPageRouteComplete(request, timestamp, started_at, std::move(callback),
++                        std::move(touch_result));
++    return;
++  }
++
++  ResolvedTarget resolved;
++  AgentRouteResult resolved_result = ResolveTarget(
++      browser, request.target, /*require_tab=*/true, &resolved);
++  if (!resolved_result.ok) {
++    OnPageRouteComplete(request, timestamp, started_at, std::move(callback),
++                        std::move(resolved_result));
++    return;
++  }
++  AgentRouteResult control =
++      EnsureCanControl(resolved.tab, *session_result.session);
++  if (!control.ok) {
++    OnPageRouteComplete(request, timestamp, started_at, std::move(callback),
++                        std::move(control));
++    return;
++  }
++
++  page_adapter_->Execute(
++      request, resolved.browser.get(), resolved.tab.get(),
++      *session_result.session,
++      base::BindOnce(&PrometheusAgentService::OnPageRouteComplete,
++                     weak_factory_.GetWeakPtr(), request, timestamp, started_at,
++                     std::move(callback)));
++}
++
++void PrometheusAgentService::OnPageRouteComplete(
++    AgentRouteRequest request,
++    base::Time timestamp,
++    base::TimeTicks started_at,
++    RouteCallback callback,
++    AgentRouteResult result) {
++  std::move(callback).Run(FinishRoute(request, timestamp, started_at,
++                                      std::move(result)));
++}
++
+ base::Time PrometheusAgentService::Now() const {
+   return now_callback_.Run();
+ }
+diff --git a/chrome/browser/prometheus/prometheus_agent_service.h b/chrome/browser/prometheus/prometheus_agent_service.h
+index 5af48d428a..809ede1086 100644
+--- a/chrome/browser/prometheus/prometheus_agent_service.h
++++ b/chrome/browser/prometheus/prometheus_agent_service.h
+@@ -29,10 +29,12 @@ class TabInterface;
+ namespace prometheus {
+ 
+ class PrometheusAgentTabData;
++class PrometheusPageAdapter;
+ 
+ class PrometheusAgentService {
+  public:
+   using NowCallback = base::RepeatingCallback<base::Time()>;
++  using RouteCallback = base::OnceCallback<void(AgentRouteResult)>;
+ 
+   explicit PrometheusAgentService(AgentSessionRegistry* session_registry);
+   PrometheusAgentService(AgentSessionRegistry* session_registry,
+@@ -43,8 +45,9 @@ class PrometheusAgentService {
+ 
+   AgentSessionResult CreateSession(std::string display_label);
+   AgentRouteResult CloseSession(std::string_view session_id);
+-  AgentRouteResult ExecuteRoute(BrowserWindowInterface* browser,
+-                                const AgentRouteRequest& request);
++  void ExecuteRoute(BrowserWindowInterface* browser,
++                    const AgentRouteRequest& request,
++                    RouteCallback callback);
+   const AgentRouteAuditLog& audit_log_for_testing() const { return audit_log_; }
+ 
+  private:
+@@ -58,6 +61,17 @@ class PrometheusAgentService {
+   };
+ 
+   base::Time Now() const;
++  AgentRouteResult ExecuteRouteSynchronously(
++      BrowserWindowInterface* browser,
++      const AgentRouteRequest& request);
++  void ExecutePageRoute(BrowserWindowInterface* browser,
++                        const AgentRouteRequest& request,
++                        RouteCallback callback);
++  void OnPageRouteComplete(AgentRouteRequest request,
++                           base::Time timestamp,
++                           base::TimeTicks started_at,
++                           RouteCallback callback,
++                           AgentRouteResult result);
+   AgentRouteResult ResolveTarget(BrowserWindowInterface* browser,
+                                  const AgentTarget& target,
+                                  bool require_tab,
+@@ -90,6 +104,7 @@ class PrometheusAgentService {
+   NowCallback now_callback_;
+   AgentRouteAuditLog audit_log_;
+   std::map<int32_t, std::unique_ptr<OwnedTabData>> tab_data_;
++  std::unique_ptr<PrometheusPageAdapter> page_adapter_;
+   base::WeakPtrFactory<PrometheusAgentService> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc b/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc
+index 992568ba68..a276bfa0c1 100644
+--- a/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_agent_service_browsertest.cc
+@@ -8,6 +8,7 @@
+ #include <string_view>
+ 
+ #include "base/test/run_until.h"
++#include "base/test/test_future.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/prometheus/prometheus_agent_audit.h"
+ #include "chrome/browser/prometheus/prometheus_agent_tab_data.h"
+@@ -100,7 +101,9 @@ class PrometheusAgentServiceBrowserTest : public InProcessBrowserTest {
+   }
+ 
+   AgentRouteResult Execute(const AgentRouteRequest& request) {
+-    return service_.ExecuteRoute(browser(), request);
++    base::test::TestFuture<AgentRouteResult> future;
++    service_.ExecuteRoute(browser(), request, future.GetCallback());
++    return future.Take();
+   }
+ 
+   AgentTarget TargetFor(tabs::TabInterface* tab) {
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.cc b/chrome/browser/prometheus/prometheus_page_adapter.cc
+index 92054bd0a7..47f160b806 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter.cc
+@@ -4,11 +4,14 @@
+ 
+ #include "chrome/browser/prometheus/prometheus_page_adapter.h"
+ 
++#include <optional>
+ #include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "base/strings/string_util.h"
+ #include "chrome/browser/prometheus/prometheus_agent_session.h"
+ #include "chrome/browser/prometheus/prometheus_page_error.h"
++#include "components/content_extraction/content/browser/inner_text.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+@@ -20,6 +23,8 @@ namespace prometheus {
+ 
+ namespace {
+ 
++constexpr size_t kDefaultReadPageMaxChars = 24000;
++
+ AgentRouteResult UnsupportedPageRoute(AgentRouteName route_name) {
+   return AgentRouteResult::Failure(
+       AgentErrorCode::kUnsupportedRoute,
+@@ -46,7 +51,42 @@ void PrometheusPageAdapter::Execute(const AgentRouteRequest& request,
+   }
+ 
+   switch (request.route_name) {
+-    case AgentRouteName::kReadPage:
++    case AgentRouteName::kReadPage: {
++      content::WebContents* web_contents = nullptr;
++      AgentRouteResult web_contents_result =
++          ResolveWebContents(tab, &web_contents);
++      if (!web_contents_result.ok) {
++        std::move(callback).Run(std::move(web_contents_result));
++        return;
++      }
++
++      const AgentPageRequest page_request =
++          request.page_request.value_or(AgentPageRequest());
++      content::RenderFrameHost* frame = nullptr;
++      AgentRouteResult frame_result =
++          ResolveFrame(web_contents, page_request.frame, &frame);
++      if (!frame_result.ok) {
++        std::move(callback).Run(std::move(frame_result));
++        return;
++      }
++      if (!IsNormalPageUrl(frame->GetLastCommittedURL())) {
++        std::move(callback).Run(PermissionBlocked(
++            "Page reads are blocked on internal or non-web URLs",
++            "Navigate the owned tab to a normal http or https page and retry"));
++        return;
++      }
++
++      const size_t max_chars = page_request.read_options.max_chars > 0
++                                   ? page_request.read_options.max_chars
++                                   : kDefaultReadPageMaxChars;
++      content_extraction::GetInnerText(
++          *frame, std::nullopt,
++          base::BindOnce(&PrometheusPageAdapter::OnInnerTextReady,
++                         weak_factory_.GetWeakPtr(), max_chars,
++                         std::move(callback)));
++      return;
++    }
++
+     case AgentRouteName::kGetDomSnapshot:
+     case AgentRouteName::kGetPageSnapshot:
+     case AgentRouteName::kExecuteJs:
+@@ -204,4 +244,25 @@ std::string PrometheusPageAdapter::BoundString(std::string input,
+   return input;
+ }
+ 
++void PrometheusPageAdapter::OnInnerTextReady(
++    size_t max_chars,
++    CompletionCallback callback,
++    std::unique_ptr<content_extraction::InnerTextResult> inner_text_result) {
++  if (!inner_text_result) {
++    std::move(callback).Run(StaleFrame(
++        "Target frame disappeared while reading visible text",
++        "Reload the page, re-resolve the frame, and retry read_page"));
++    return;
++  }
++
++  AgentPageResult page_result;
++  page_result.visible_text =
++      BoundString(std::move(inner_text_result->inner_text), max_chars,
++                  &page_result.truncated, &page_result.omitted_count);
++  AgentRouteResult result =
++      AgentRouteResult::Success({"visible_text_returned"});
++  result.page_result = std::move(page_result);
++  std::move(callback).Run(std::move(result));
++}
++
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter.h b/chrome/browser/prometheus/prometheus_page_adapter.h
+index b2b177fcb4..aa773a22b1 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter.h
++++ b/chrome/browser/prometheus/prometheus_page_adapter.h
+@@ -6,9 +6,11 @@
+ #define CHROME_BROWSER_PROMETHEUS_PROMETHEUS_PAGE_ADAPTER_H_
+ 
+ #include <cstddef>
++#include <memory>
+ #include <string>
+ 
+ #include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
+ #include "chrome/browser/prometheus/prometheus_agent_route.h"
+ 
+ class BrowserWindowInterface;
+@@ -19,6 +21,10 @@ class RenderFrameHost;
+ class WebContents;
+ }  // namespace content
+ 
++namespace content_extraction {
++struct InnerTextResult;
++}  // namespace content_extraction
++
+ namespace tabs {
+ class TabInterface;
+ }  // namespace tabs
+@@ -56,6 +62,12 @@ class PrometheusPageAdapter {
+                                  size_t max_chars,
+                                  bool* truncated,
+                                  size_t* omitted_count);
++  void OnInnerTextReady(
++      size_t max_chars,
++      CompletionCallback callback,
++      std::unique_ptr<content_extraction::InnerTextResult> inner_text_result);
++
++  base::WeakPtrFactory<PrometheusPageAdapter> weak_factory_{this};
+ };
+ 
+ }  // namespace prometheus
+diff --git a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+index a72662bc09..22b84fb3b9 100644
+--- a/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
++++ b/chrome/browser/prometheus/prometheus_page_adapter_browsertest.cc
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ #include "base/time/time.h"
++#include "base/test/test_future.h"
+ #include "chrome/browser/prometheus/prometheus_agent_service.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
+ #include "chrome/browser/ui/browser.h"
+@@ -46,7 +47,9 @@ class PrometheusPageAdapterBrowserTest : public InProcessBrowserTest {
+   }
+ 
+   AgentRouteResult Execute(const AgentRouteRequest& request) {
+-    return service_.ExecuteRoute(browser(), request);
++    base::test::TestFuture<AgentRouteResult> future;
++    service_.ExecuteRoute(browser(), request, future.GetCallback());
++    return future.Take();
+   }
+ 
+   AgentTarget TargetFor(tabs::TabInterface* tab) {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,312 @@
+From df4d6f207733f2b1284c89a13e9558b843f32212 Mon Sep 17 00:00:00 2001
+From: Lakshman <lakshman@lakshman-GG9LQ90J61.local>
+Date: Sun, 12 Jul 2026 07:42:55 -0500
+Subject: [PATCH 13/38] test(18-05): add failing APC snapshot transform tests
+
+- specify full and compact node bounds with omitted counts
+- cover document-scoped refs and FindNodeWithID re-resolution
+- require redacted-frame isolation and valid bounded JSON
+---
+ chrome/browser/prometheus/BUILD.gn            |   3 +
+ .../prometheus_page_snapshot_unittest.cc      | 268 ++++++++++++++++++
+ 2 files changed, 271 insertions(+)
+ create mode 100644 chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc
+
+diff --git a/chrome/browser/prometheus/BUILD.gn b/chrome/browser/prometheus/BUILD.gn
+index 13fb81d330..13e14c3d1d 100644
+--- a/chrome/browser/prometheus/BUILD.gn
++++ b/chrome/browser/prometheus/BUILD.gn
+@@ -182,6 +182,7 @@ test("prometheus_unittests") {
+     "prometheus_color_mixer_unittest.cc",
+     "prometheus_css_emission_unittest.cc",
+     "prometheus_page_adapter_unittest.cc",
++    "prometheus_page_snapshot_unittest.cc",
+     "prometheus_tab_state_unittest.cc",
+     "prometheus_webui_unittest.cc",
+   ]
+@@ -207,6 +208,8 @@ test("prometheus_unittests") {
+     "//chrome/browser/ui/color:color_headers",
+     "//chrome/browser/ui/color:mixers",
+     "//chrome/common:constants",
++    "//components/optimization_guide/content/browser",
++    "//components/optimization_guide/proto:optimization_guide_proto",
+     "//components/prefs:test_support",
+     "//components/tabs:test_support",
+     "//content/test:run_all_unittests",
+diff --git a/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc b/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc
+new file mode 100644
+index 0000000000..0ee15f0a1f
+--- /dev/null
++++ b/chrome/browser/prometheus/prometheus_page_snapshot_unittest.cc
+@@ -0,0 +1,268 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++#include "base/json/json_reader.h"
++#include "base/values.h"
++#include "components/optimization_guide/proto/features/common_quality_data.pb.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace prometheus {
++
++std::string BuildSnapshotJson(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    bool compact,
++    size_t max_nodes,
++    bool* out_truncated,
++    size_t* out_omitted_count);
++
++std::string BuildSnapshotJson(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    const std::string& primary_document_token,
++    bool compact,
++    size_t max_nodes,
++    size_t max_chars,
++    bool* out_truncated,
++    size_t* out_omitted_count);
++
++const optimization_guide::proto::ContentNode* ResolveSnapshotNodeRef(
++    const optimization_guide::proto::AnnotatedPageContent& page_content,
++    std::string_view ref,
++    optimization_guide::proto::DocumentIdentifier* out_document_identifier);
++
++namespace {
++
++using optimization_guide::proto::AnnotatedPageContent;
++using optimization_guide::proto::ContentAttributeType;
++using optimization_guide::proto::ContentNode;
++using optimization_guide::proto::DocumentIdentifier;
++
++void SetNode(ContentNode* node, int dom_node_id, ContentAttributeType type) {
++  auto* attributes = node->mutable_content_attributes();
++  attributes->set_common_ancestor_dom_node_id(dom_node_id);
++  attributes->set_attribute_type(type);
++}
++
++ContentNode* AddNode(ContentNode* parent,
++                     int dom_node_id,
++                     ContentAttributeType type) {
++  ContentNode* node = parent->add_children_nodes();
++  SetNode(node, dom_node_id, type);
++  return node;
++}
++
++AnnotatedPageContent MakePageContent() {
++  AnnotatedPageContent page_content;
++  page_content.mutable_main_frame_data()
++      ->mutable_document_identifier()
++      ->set_serialized_token("main-doc");
++  SetNode(page_content.mutable_root_node(), 1,
++          optimization_guide::proto::CONTENT_ATTRIBUTE_ROOT);
++  return page_content;
++}
++
++const base::DictValue* FindNodeByRef(const base::ListValue& nodes,
++                                     std::string_view ref) {
++  for (const base::Value& node : nodes) {
++    if (!node.is_dict()) {
++      continue;
++    }
++    const std::string* candidate = node.GetDict().FindString("ref");
++    if (candidate && *candidate == ref) {
++      return &node.GetDict();
++    }
++  }
++  return nullptr;
++}
++
++TEST(PrometheusPageSnapshotTest, BoundsFullModeNodeCount) {
++  AnnotatedPageContent page_content = MakePageContent();
++  ContentNode* anchor =
++      AddNode(page_content.mutable_root_node(), 2,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_ANCHOR);
++  anchor->mutable_content_attributes()->set_label("Prometheus docs");
++  ContentNode* text =
++      AddNode(page_content.mutable_root_node(), 3,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_TEXT);
++  text->mutable_content_attributes()->mutable_text_data()->set_text_content(
++      "Plain page text");
++
++  bool truncated = false;
++  size_t omitted_count = 0;
++  const std::string json =
++      BuildSnapshotJson(page_content, "main-doc", /*compact=*/false,
++                        /*max_nodes=*/2, &truncated, &omitted_count);
++
++  std::optional<base::Value> parsed =
++      base::JSONReader::Read(json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(parsed.has_value());
++  ASSERT_TRUE(parsed->is_list());
++  ASSERT_EQ(2u, parsed->GetList().size());
++  EXPECT_EQ("main-doc:1", *parsed->GetList()[0].GetDict().FindString("ref"));
++  EXPECT_TRUE(truncated);
++  EXPECT_EQ(1u, omitted_count);
++}
++
++TEST(PrometheusPageSnapshotTest, CompactModeKeepsActionableNodes) {
++  AnnotatedPageContent page_content = MakePageContent();
++  ContentNode* text =
++      AddNode(page_content.mutable_root_node(), 2,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_TEXT);
++  text->mutable_content_attributes()->mutable_text_data()->set_text_content(
++      "Non-actionable text");
++
++  ContentNode* anchor =
++      AddNode(page_content.mutable_root_node(), 3,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_ANCHOR);
++  anchor->mutable_content_attributes()->set_label("Open link");
++
++  ContentNode* form_control =
++      AddNode(page_content.mutable_root_node(), 4,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL);
++  auto* form_data =
++      form_control->mutable_content_attributes()->mutable_form_control_data();
++  form_data->set_field_name("query");
++  form_data->set_form_control_type(
++      optimization_guide::proto::FORM_CONTROL_TYPE_INPUT_TEXT);
++  form_control->mutable_content_attributes()
++      ->mutable_interaction_info()
++      ->set_is_focusable(true);
++
++  AddNode(page_content.mutable_root_node(), 5,
++          optimization_guide::proto::CONTENT_ATTRIBUTE_HEADING);
++
++  bool full_truncated = false;
++  size_t full_omitted = 0;
++  const std::string full_json =
++      BuildSnapshotJson(page_content, "main-doc", /*compact=*/false,
++                        /*max_nodes=*/20, &full_truncated, &full_omitted);
++  bool compact_truncated = false;
++  size_t compact_omitted = 0;
++  const std::string compact_json =
++      BuildSnapshotJson(page_content, "main-doc", /*compact=*/true,
++                        /*max_nodes=*/20, &compact_truncated, &compact_omitted);
++
++  std::optional<base::Value> full =
++      base::JSONReader::Read(full_json, base::JSON_PARSE_RFC);
++  std::optional<base::Value> compact =
++      base::JSONReader::Read(compact_json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(full.has_value() && full->is_list());
++  ASSERT_TRUE(compact.has_value() && compact->is_list());
++  EXPECT_LT(compact->GetList().size(), full->GetList().size());
++  EXPECT_EQ(3u, compact->GetList().size());
++  EXPECT_EQ(2u, compact_omitted);
++  EXPECT_FALSE(compact_truncated);
++}
++
++TEST(PrometheusPageSnapshotTest, EncodesAndResolvesDocumentScopedRefs) {
++  AnnotatedPageContent page_content = MakePageContent();
++  ContentNode* iframe =
++      AddNode(page_content.mutable_root_node(), 2,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
++  iframe->mutable_content_attributes()
++      ->mutable_iframe_data()
++      ->mutable_frame_data()
++      ->mutable_document_identifier()
++      ->set_serialized_token("child-doc");
++  ContentNode* child = AddNode(
++      iframe, 42, optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL);
++  child->mutable_content_attributes()
++      ->mutable_form_control_data()
++      ->set_field_name("child-field");
++
++  bool truncated = false;
++  size_t omitted_count = 0;
++  const std::string json =
++      BuildSnapshotJson(page_content, "main-doc", /*compact=*/false,
++                        /*max_nodes=*/20, &truncated, &omitted_count);
++  std::optional<base::Value> parsed =
++      base::JSONReader::Read(json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(parsed.has_value() && parsed->is_list());
++  EXPECT_NE(nullptr, FindNodeByRef(parsed->GetList(), "child-doc:42"));
++
++  DocumentIdentifier resolved_document;
++  EXPECT_EQ(child, ResolveSnapshotNodeRef(page_content, "child-doc:42",
++                                          &resolved_document));
++  EXPECT_EQ("child-doc", resolved_document.serialized_token());
++  EXPECT_EQ(nullptr, ResolveSnapshotNodeRef(page_content, "child-doc:not-id",
++                                            &resolved_document));
++  EXPECT_EQ(nullptr, ResolveSnapshotNodeRef(page_content, "wrong-doc:42",
++                                            &resolved_document));
++}
++
++TEST(PrometheusPageSnapshotTest, EmitsRedactedIframeMarkerWithoutChildren) {
++  AnnotatedPageContent page_content = MakePageContent();
++  ContentNode* iframe =
++      AddNode(page_content.mutable_root_node(), 2,
++              optimization_guide::proto::CONTENT_ATTRIBUTE_IFRAME);
++  iframe->mutable_content_attributes()
++      ->mutable_iframe_data()
++      ->mutable_redacted_frame_metadata()
++      ->set_reason(
++          optimization_guide::proto::
++              IframeData_RedactedFrameMetadata_Reason_REASON_CROSS_SITE);
++  ContentNode* secret =
++      AddNode(iframe, 3, optimization_guide::proto::CONTENT_ATTRIBUTE_TEXT);
++  secret->mutable_content_attributes()->mutable_text_data()->set_text_content(
++      "redacted-child-must-not-leak");
++
++  bool truncated = false;
++  size_t omitted_count = 0;
++  const std::string json =
++      BuildSnapshotJson(page_content, "main-doc", /*compact=*/false,
++                        /*max_nodes=*/20, &truncated, &omitted_count);
++
++  std::optional<base::Value> parsed =
++      base::JSONReader::Read(json, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(parsed.has_value() && parsed->is_list());
++  ASSERT_EQ(2u, parsed->GetList().size());
++  const base::DictValue* marker =
++      FindNodeByRef(parsed->GetList(), "main-doc:2");
++  ASSERT_NE(nullptr, marker);
++  EXPECT_TRUE(marker->FindBool("frame_restricted").value_or(false));
++  EXPECT_EQ("REASON_CROSS_SITE",
++            *marker->FindString("frame_restricted_reason"));
++  EXPECT_EQ(std::string::npos, json.find("redacted-child-must-not-leak"));
++}
++
++TEST(PrometheusPageSnapshotTest, CharacterBoundKeepsJsonSyntacticallyValid) {
++  AnnotatedPageContent page_content = MakePageContent();
++  for (int id = 2; id < 12; ++id) {
++    ContentNode* node =
++        AddNode(page_content.mutable_root_node(), id,
++                optimization_guide::proto::CONTENT_ATTRIBUTE_FORM_CONTROL);
++    node->mutable_content_attributes()->set_label(
++        "long-actionable-control-label");
++  }
++
++  bool truncated = false;
++  size_t omitted_count = 0;
++  const std::string bounded = BuildSnapshotJson(
++      page_content, "main-doc", /*compact=*/false, /*max_nodes=*/20,
++      /*max_chars=*/120, &truncated, &omitted_count);
++  EXPECT_LE(bounded.size(), 120u);
++  std::optional<base::Value> parsed =
++      base::JSONReader::Read(bounded, base::JSON_PARSE_RFC);
++  ASSERT_TRUE(parsed.has_value() && parsed->is_list());
++  EXPECT_TRUE(truncated);
++  EXPECT_GT(omitted_count, 0u);
++
++  truncated = false;
++  omitted_count = 0;
++  const std::string minimum = BuildSnapshotJson(
++      page_content, "main-doc", /*compact=*/false, /*max_nodes=*/20,
++      /*max_chars=*/1, &truncated, &omitted_count);
++  EXPECT_EQ("[]", minimum);
++  EXPECT_TRUE(
++      base::JSONReader::Read(minimum, base::JSON_PARSE_RFC).has_value());
++  EXPECT_TRUE(truncated);
++  EXPECT_GT(omitted_count, 0u);
++}
++
++}  // namespace
++}  // namespace prometheus
+-- 
+2.54.0 (Apple Git-157)
+
